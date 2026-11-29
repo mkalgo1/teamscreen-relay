@@ -1,65 +1,222 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
+
+interface WorkerLocation {
+  latitude: number;
+  longitude: number;
+  accuracy?: number;
+  provider?: string;
+  timestamp?: number;
+}
 
 interface WorkerInfo {
   workerId: string;
   name: string;
   department: string;
   hostname: string;
+  platform?: "windows" | "android" | string;
+  deviceType?: "desktop" | "phone" | string;
   status: "online" | "streaming" | "idle";
   screenResolution: string;
   lastPing: number;
   streamRequested?: boolean;
   guidanceMessage?: string;
+  guidanceNotepadActive?: boolean;
   ip?: string;
+  location?: WorkerLocation;
 }
 
-export default function Home() {
+interface FileItem {
+  name: string;
+  isDir: boolean;
+  size: number;
+  modified: number;
+  driveTotal?: number;
+  driveFree?: number;
+  driveUsedPercent?: number;
+  isRecycleBinItem?: boolean;
+  originalPath?: string;
+}
+
+interface CustomerLog {
+  id: string;
+  workerId: string;
+  workerName: string;
+  type: "call" | "message";
+  customerName: string;
+  customerPhone: string;
+  direction: "incoming" | "outgoing";
+  status: "completed" | "missed" | "followup";
+  duration?: string;
+  notes?: string;
+  timestamp: number;
+}
+
+type TabView = "stream" | "files" | "fleet" | "cs" | "gps";
+
+export default function CEOAdminMiniApp() {
+  // Navigation & Core State
+  const [activeTab, setActiveTab] = useState<TabView>("stream");
+  const [relayUrl, setRelayUrl] = useState<string>("");
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
+  const [isTelegramWebApp, setIsTelegramWebApp] = useState(false);
+  const [telegramUser, setTelegramUser] = useState<string | null>(null);
+
+  // Live Screen State
+  const [isStreaming, setIsStreaming] = useState(false);
   const [currentFrame, setCurrentFrame] = useState<string | null>(null);
   const [fps, setFps] = useState(0);
-  const [guidanceText, setGuidanceText] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [relayOrigin, setRelayOrigin] = useState("");
-  const [isStreaming, setIsStreaming] = useState(false);
-
+  const [frameDimensions, setFrameDimensions] = useState<{ w: number; h: number } | null>(null);
+  const [clickEffect, setClickEffect] = useState<{ x: number; y: number } | null>(null);
+  const canvasContainerRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const frameCountRef = useRef(0);
   const lastFpsTimeRef = useRef(0);
+  const [currentTime, setCurrentTime] = useState<number>(0);
 
   useEffect(() => {
     lastFpsTimeRef.current = Date.now();
+    setCurrentTime(Date.now());
+    const timer = setInterval(() => setCurrentTime(Date.now()), 1000);
+    return () => clearInterval(timer);
   }, []);
 
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      setRelayOrigin(window.location.origin);
+  // Keyboard & Guidance State
+  const [remoteKeyText, setRemoteKeyText] = useState("");
+  const [guidanceText, setGuidanceText] = useState("");
+  const [isNotepadOpen, setIsNotepadOpen] = useState(false);
+
+  // File Manager State
+  const [currentPath, setCurrentPath] = useState<string>("");
+  const [fileItems, setFileItems] = useState<FileItem[]>([]);
+  const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
+  const [fileStatus, setFileStatus] = useState<string>("");
+  const [fileLoading, setFileLoading] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [showNewFolderModal, setShowNewFolderModal] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Customer Service & GPS State
+  const [csLogs, setCsLogs] = useState<CustomerLog[]>([]);
+  const [fleetSearch, setFleetSearch] = useState("");
+
+  // Keepalive Ping Status
+  const [pingStatus, setPingStatus] = useState<string>("Checking...");
+  const [pingLatency, setPingLatency] = useState<number | null>(null);
+
+  // Trigger Telegram Haptic Feedback if running in Telegram
+  const triggerHaptic = useCallback(() => {
+    if (typeof window !== "undefined" && (window as any).Telegram?.WebApp?.HapticFeedback) {
+      try {
+        (window as any).Telegram.WebApp.HapticFeedback.impactOccurred("light");
+      } catch {}
     }
   }, []);
 
-  // Poll workers list every 2 seconds
+  // Initialize Telegram WebApp & Origin
   useEffect(() => {
-    const fetchWorkers = async () => {
-      try {
-        const res = await fetch("/api/workers");
-        if (res.ok) {
-          const data = await res.json();
-          setWorkers(data.workers || []);
-        }
-      } catch (err) {
-        console.error("Failed to fetch workers:", err);
-      }
-    };
+    if (typeof window !== "undefined") {
+      setRelayUrl(window.location.origin);
 
+      const tg = (window as any).Telegram?.WebApp;
+      if (tg) {
+        setIsTelegramWebApp(true);
+        try {
+          tg.ready();
+          tg.expand();
+          if (tg.initDataUnsafe?.user?.first_name) {
+            setTelegramUser(tg.initDataUnsafe.user.first_name);
+          }
+        } catch (e) {
+          console.warn("Telegram WebApp init error:", e);
+        }
+      }
+    }
+  }, []);
+
+  // Check Keepalive Ping
+  const checkPing = useCallback(async () => {
+    const start = Date.now();
+    try {
+      const res = await fetch("/api/ping");
+      if (res.ok) {
+        const data = await res.json();
+        setPingStatus(data.status || "LIVE 24/7");
+        setPingLatency(Date.now() - start);
+      } else {
+        setPingStatus("Offline");
+      }
+    } catch {
+      setPingStatus("Error");
+    }
+  }, []);
+
+  useEffect(() => {
+    checkPing();
+    const interval = setInterval(checkPing, 10000);
+    return () => clearInterval(interval);
+  }, [checkPing]);
+
+  // Poll Workers Fleet every 2 seconds
+  const fetchWorkers = useCallback(async () => {
+    try {
+      const res = await fetch("/api/workers");
+      if (res.ok) {
+        const data = await res.json();
+        const workerList: WorkerInfo[] = data.workers || [];
+        setWorkers(workerList);
+
+        // Auto-select first worker if none selected
+        if (workerList.length > 0) {
+          setSelectedWorkerId((prev) => {
+            if (!prev) return workerList[0].workerId;
+            const exists = workerList.some((w) => w.workerId === prev);
+            return exists ? prev : workerList[0].workerId;
+          });
+        } else {
+          setSelectedWorkerId(null);
+        }
+      }
+    } catch (err) {
+      console.error("Failed to fetch workers:", err);
+    }
+  }, []);
+
+  useEffect(() => {
     fetchWorkers();
     const interval = setInterval(fetchWorkers, 2000);
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchWorkers]);
 
-  // Poll frames when a worker is selected
+  const selectedWorker = workers.find((w) => w.workerId === selectedWorkerId);
+
+  // Sync stream requested status with server
+  const setStreamActive = async (enable: boolean) => {
+    triggerHaptic();
+    setIsStreaming(enable);
+    if (!selectedWorkerId) return;
+
+    try {
+      await fetch("/api/stream/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          streamRequested: enable,
+          guidanceMessage: guidanceText,
+          guidanceNotepadActive: isNotepadOpen,
+        }),
+      });
+    } catch (err) {
+      console.error("Failed to set stream session:", err);
+    }
+  };
+
+  // Poll Stream Frames
   useEffect(() => {
-    if (!selectedWorkerId || !isStreaming) {
+    if (!selectedWorkerId || !isStreaming || activeTab !== "stream") {
       setCurrentFrame(null);
       setFps(0);
       return;
@@ -68,14 +225,15 @@ export default function Home() {
     let active = true;
 
     const pullFrame = async () => {
-      if (!active) return;
       try {
-        const res = await fetch(`/api/stream/frame?workerId=${selectedWorkerId}`);
+        const res = await fetch(`/api/stream/frame?workerId=${encodeURIComponent(selectedWorkerId)}`);
         if (res.ok) {
           const data = await res.json();
-          if (data.frame) {
+          if (data.ok && data.frame && active) {
             setCurrentFrame(`data:image/jpeg;base64,${data.frame}`);
-            frameCountRef.current++;
+
+            // FPS calculation
+            frameCountRef.current += 1;
             const now = Date.now();
             if (now - lastFpsTimeRef.current >= 1000) {
               setFps(frameCountRef.current);
@@ -84,303 +242,1101 @@ export default function Home() {
             }
           }
         }
-      } catch (e) {
-        // frame miss
-      }
-      if (active) {
-        setTimeout(pullFrame, 40); // target ~25 FPS
+      } catch (err) {
+        console.error("Error pulling frame:", err);
+      } finally {
+        if (active) {
+          setTimeout(pullFrame, 65); // ~15-20 FPS
+        }
       }
     };
 
     pullFrame();
-
     return () => {
       active = false;
     };
-  }, [selectedWorkerId, isStreaming]);
+  }, [selectedWorkerId, isStreaming, activeTab]);
 
-  const handleSelectWorker = async (workerId: string) => {
-    setSelectedWorkerId(workerId);
-    setIsStreaming(true);
+  // Touch / Click on Screen canvas to dispatch remote click
+  const handleCanvasClick = async (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+    if (!selectedWorkerId || !imgRef.current) return;
+    triggerHaptic();
+
+    const rect = imgRef.current.getBoundingClientRect();
+    let clientX = 0;
+    let clientY = 0;
+
+    if ("touches" in e) {
+      if (e.touches.length === 0) return;
+      clientX = e.touches[0].clientX;
+      clientY = e.touches[0].clientY;
+    } else {
+      clientX = e.clientX;
+      clientY = e.clientY;
+    }
+
+    const clickX = clientX - rect.left;
+    const clickY = clientY - rect.top;
+
+    if (clickX < 0 || clickX > rect.width || clickY < 0 || clickY > rect.height) {
+      return;
+    }
+
+    const xRatio = Math.max(0, Math.min(1, clickX / rect.width));
+    const yRatio = Math.max(0, Math.min(1, clickY / rect.height));
+
+    // Show visual ripple
+    setClickEffect({ x: clientX, y: clientY });
+    setTimeout(() => setClickEffect(null), 500);
+
     try {
-      await fetch("/api/stream/session", {
+      await fetch("/api/stream/input", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workerId, streamRequested: true }),
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          eventType: "click",
+          xRatio,
+          yRatio,
+        }),
       });
-    } catch (e) {
-      console.error(e);
+    } catch (err) {
+      console.error("Failed to send click:", err);
     }
   };
 
-  const handleStopStream = async () => {
+  // Remote Keyboard Input Dispatch
+  const sendRemoteKey = async (key: string) => {
     if (!selectedWorkerId) return;
-    setIsStreaming(false);
+    triggerHaptic();
+    try {
+      await fetch("/api/stream/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          eventType: "key",
+          key,
+        }),
+      });
+    } catch (err) {
+      console.error("Failed to send key:", err);
+    }
+  };
+
+  const sendRemoteText = async () => {
+    if (!selectedWorkerId || !remoteKeyText.trim()) return;
+    triggerHaptic();
+    const textToSend = remoteKeyText;
+    setRemoteKeyText("");
+    try {
+      await fetch("/api/stream/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          eventType: "type",
+          text: textToSend,
+        }),
+      });
+    } catch (err) {
+      console.error("Failed to send text:", err);
+    }
+  };
+
+  // Guidance Notepad Sync
+  const updateGuidance = async (text: string, activeNotepad: boolean) => {
+    setGuidanceText(text);
+    setIsNotepadOpen(activeNotepad);
+    if (!selectedWorkerId) return;
+
     try {
       await fetch("/api/stream/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workerId: selectedWorkerId, streamRequested: false }),
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          streamRequested: isStreaming,
+          guidanceMessage: text,
+          guidanceNotepadActive: activeNotepad,
+        }),
       });
-    } catch (e) {
-      console.error(e);
+    } catch (err) {
+      console.error("Failed to update guidance:", err);
     }
   };
 
-  const handleSendGuidance = async () => {
-    if (!selectedWorkerId || !guidanceText.trim()) return;
+  // Remote File Manager Operations
+  const sendFileCommand = async (action: string, path?: string, extra?: Record<string, any>) => {
+    if (!selectedWorkerId) return;
+    triggerHaptic();
+    setFileLoading(true);
+    setFileStatus(`Executing ${action}...`);
+
     try {
-      await fetch("/api/stream/session", {
+      await fetch("/api/files/command", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workerId: selectedWorkerId, guidanceMessage: guidanceText }),
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          action,
+          path,
+          ...extra,
+        }),
       });
-      setGuidanceText("");
-    } catch (e) {
-      console.error(e);
+
+      // Poll result
+      let attempts = 0;
+      const pollResult = async () => {
+        attempts++;
+        const res = await fetch(`/api/files/result?workerId=${encodeURIComponent(selectedWorkerId)}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.ok && data.result) {
+            const r = data.result;
+            setCurrentPath(r.currentPath || path || "");
+            if (r.items) {
+              setFileItems(r.items);
+            }
+            if (r.statusMessage) {
+              setFileStatus(r.statusMessage);
+            }
+            // Check if file download returned
+            if (r.action === "download" && r.fileData && r.fileName) {
+              const link = document.createElement("a");
+              link.href = `data:application/octet-stream;base64,${r.fileData}`;
+              link.download = r.fileName;
+              link.click();
+              setFileStatus(`Downloaded: ${r.fileName}`);
+            }
+            setFileLoading(false);
+            return;
+          }
+        }
+        if (attempts < 15) {
+          setTimeout(pollResult, 300);
+        } else {
+          setFileLoading(false);
+          setFileStatus("Command timed out or pending.");
+        }
+      };
+
+      setTimeout(pollResult, 300);
+    } catch (err) {
+      console.error("File command error:", err);
+      setFileLoading(false);
+      setFileStatus("Error dispatching file command");
     }
   };
 
-  const copyRelayUrl = () => {
-    if (relayOrigin) {
-      navigator.clipboard.writeText(relayOrigin);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+  // Initial load of files when entering files tab
+  useEffect(() => {
+    if (activeTab === "files" && selectedWorkerId && fileItems.length === 0) {
+      sendFileCommand("list_dir", "");
     }
+  }, [activeTab, selectedWorkerId]);
+
+  // Handle Upload
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedWorkerId) return;
+
+    setFileLoading(true);
+    setFileStatus(`Uploading ${file.name}...`);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const b64 = (reader.result as string).split(",")[1];
+      sendFileCommand("upload", currentPath, {
+        fileName: file.name,
+        fileData: b64,
+      });
+    };
+    reader.readAsDataURL(file);
+    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const activeWorker = workers.find((w) => w.workerId === selectedWorkerId);
+  // Poll CS Logs
+  const fetchCsLogs = useCallback(async () => {
+    try {
+      const res = await fetch("/api/cs/logs");
+      if (res.ok) {
+        const data = await res.json();
+        setCsLogs(data.logs || []);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "cs") {
+      fetchCsLogs();
+      const interval = setInterval(fetchCsLogs, 3000);
+      return () => clearInterval(interval);
+    }
+  }, [activeTab, fetchCsLogs]);
+
+  // Clear Inactive Workers
+  const handleClearInactive = async () => {
+    triggerHaptic();
+    try {
+      await fetch("/api/workers", { method: "DELETE" });
+      fetchWorkers();
+    } catch {}
+  };
+
+  // Filtered workers
+  const filteredWorkers = workers.filter((w) => {
+    if (!fleetSearch) return true;
+    const q = fleetSearch.toLowerCase();
+    return (
+      w.name.toLowerCase().includes(q) ||
+      w.department.toLowerCase().includes(q) ||
+      w.hostname.toLowerCase().includes(q) ||
+      w.workerId.toLowerCase().includes(q)
+    );
+  });
 
   return (
-    <div className="min-h-screen bg-[#070B14] text-slate-100 flex flex-col font-sans selection:bg-emerald-500 selection:text-black">
-      {/* Top Navbar */}
-      <header className="border-b border-slate-800/80 bg-[#0A0F1D]/90 backdrop-blur-md sticky top-0 z-50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-emerald-500/20">
-            <svg className="w-6 h-6 text-black" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-            </svg>
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-extrabold tracking-tight text-lg text-white">TEAMSCREEN</span>
-              <span className="text-[10px] uppercase font-bold tracking-widest px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                Live Relay
-              </span>
+    <div className="flex flex-col min-h-screen bg-slate-50 text-slate-800">
+      {/* 👑 EXECUTIVE WHITE PRO MAX HEADER */}
+      <header className="sticky top-0 z-50 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 py-2.5 shadow-xs">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
+          {/* Brand & Telegram Badge */}
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-500/20">
+              👑
             </div>
-            <p className="text-xs text-slate-400">CEO Executive Observation & Guidance Hub</p>
-          </div>
-        </div>
-
-        {/* Live Ping Relay URL Box */}
-        <div className="flex items-center gap-2 bg-[#0F172A] border border-slate-700/60 rounded-xl p-1.5 px-3">
-          <span className="flex h-2 w-2 relative">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-          </span>
-          <span className="text-xs text-slate-400 font-medium">Relay Ping URL:</span>
-          <code className="text-xs font-mono text-emerald-300 bg-emerald-950/40 px-2 py-0.5 rounded border border-emerald-500/20">
-            {relayOrigin || "https://teamscreen-relay.vercel.app"}
-          </code>
-          <button
-            onClick={copyRelayUrl}
-            className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black transition-colors"
-          >
-            {copied ? "Copied!" : "Copy"}
-          </button>
-        </div>
-      </header>
-
-      {/* Main Body */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left Column: Fleet List */}
-        <div className="lg:col-span-4 flex flex-col gap-4">
-          <div className="bg-[#0F172A]/70 border border-slate-800 rounded-2xl p-5 backdrop-blur-sm">
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm font-bold uppercase tracking-wider text-slate-300">Connected Fleet</h2>
-                <span className="text-xs bg-slate-800 text-emerald-400 px-2 py-0.5 rounded-full font-mono font-bold">
-                  {workers.length}
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="font-extrabold text-sm tracking-tight text-slate-900">
+                  CEO COMMAND
+                </span>
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/60">
+                  PRO MAX
                 </span>
               </div>
-              <span className="text-xs text-slate-500">Auto-refresh 2s</span>
+              <p className="text-[10px] text-slate-500">
+                {telegramUser ? `Hello CEO ${telegramUser}` : "Executive Mobile Center"}
+              </p>
             </div>
+          </div>
 
+          {/* 24/7 Keepalive & Fleet Counter Badges */}
+          <div className="flex items-center gap-1.5">
+            {/* 24/7 Live Pulse */}
+            <a
+              href="/api/ping"
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/60 text-[11px] font-semibold hover:bg-emerald-100 transition-colors"
+              title="Click to inspect 24/7 keepalive ping"
+            >
+              <span className="relative flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+              </span>
+              <span>24/7 LIVE</span>
+              {pingLatency !== null && <span className="text-[9px] text-emerald-600/80">({pingLatency}ms)</span>}
+            </a>
+
+            {/* Online Fleet Badge */}
+            <div className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold">
+              <span className="w-1.5 h-1.5 rounded-full bg-blue-600"></span>
+              <span>{workers.length} Online</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Worker Quick Switcher Dropdown (Visible on all tabs) */}
+        <div className="max-w-7xl mx-auto mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0">
+            <span className="text-slate-400 font-medium whitespace-nowrap">Target:</span>
             {workers.length === 0 ? (
-              <div className="py-12 px-4 text-center border border-dashed border-slate-800 rounded-xl bg-slate-900/30">
-                <div className="w-10 h-10 rounded-full bg-slate-800 flex items-center justify-center mx-auto mb-3 text-slate-400">
-                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                  </svg>
-                </div>
-                <p className="text-sm font-medium text-slate-300">No Workers Connected Yet</p>
-                <p className="text-xs text-slate-500 mt-1">
-                  Launch <span className="text-emerald-400 font-mono">WorkerRelay.exe</span> on any workstation to link it live.
-                </p>
-              </div>
+              <span className="text-slate-500 italic">No worker devices online</span>
             ) : (
-              <div className="flex flex-col gap-2.5 max-h-[540px] overflow-y-auto pr-1">
-                {workers.map((w) => {
-                  const isSelected = w.workerId === selectedWorkerId;
-                  const isLive = w.status === "streaming";
-                  return (
-                    <button
-                      key={w.workerId}
-                      onClick={() => handleSelectWorker(w.workerId)}
-                      className={`text-left p-3.5 rounded-xl border transition-all duration-200 relative overflow-hidden ${
-                        isSelected
-                          ? "bg-slate-800/90 border-emerald-500/80 shadow-lg shadow-emerald-500/10 ring-1 ring-emerald-500/40"
-                          : "bg-slate-900/60 border-slate-800 hover:border-slate-700 hover:bg-slate-800/40"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`w-2.5 h-2.5 rounded-full ${
-                                isLive ? "bg-cyan-400 animate-pulse" : "bg-emerald-400"
-                              }`}
-                            />
-                            <span className="font-semibold text-sm text-slate-100">{w.name}</span>
-                          </div>
-                          <p className="text-xs text-slate-400 mt-0.5 ml-4.5">
-                            {w.department} • <span className="font-mono text-slate-400">{w.hostname}</span>
-                          </p>
-                        </div>
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase tracking-wider ${
-                            isLive
-                              ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/30"
-                              : "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                          }`}
-                        >
-                          {isLive ? "STREAMING" : "ONLINE"}
-                        </span>
-                      </div>
-                      <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400 border-t border-slate-800/60 pt-2">
-                        <span>Res: {w.screenResolution}</span>
-                        <span className="text-emerald-400 font-mono">
-                          active ping
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+              <select
+                value={selectedWorkerId || ""}
+                onChange={(e) => {
+                  triggerHaptic();
+                  setSelectedWorkerId(e.target.value);
+                  setIsStreaming(false);
+                }}
+                className="bg-slate-50 border border-slate-200 text-slate-800 rounded-md px-2 py-1 font-semibold flex-1 truncate focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+              >
+                {workers.map((w) => (
+                  <option key={w.workerId} value={w.workerId}>
+                    {w.platform === "android" ? "📱 " : "💻 "}
+                    {w.name} ({w.department}) - {w.hostname}
+                  </option>
+                ))}
+              </select>
             )}
           </div>
 
-          {/* Quick System Info Card */}
-          <div className="bg-[#0F172A]/70 border border-slate-800 rounded-2xl p-5 backdrop-blur-sm text-xs text-slate-400 space-y-2">
-            <div className="flex justify-between">
-              <span>Relay Engine</span>
-              <span className="text-slate-200 font-mono">Next.js Edge / Vercel</span>
+          {selectedWorker && (
+            <div className="flex items-center gap-1 text-[11px] text-slate-500 shrink-0">
+              <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-600">
+                {selectedWorker.screenResolution || "1080p"}
+              </span>
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  selectedWorker.status === "streaming" ? "bg-red-500 animate-pulse" : "bg-emerald-500"
+                }`}
+              />
             </div>
-            <div className="flex justify-between">
-              <span>Screen Protocol</span>
-              <span className="text-emerald-400 font-mono">MSS Low-CPU Turbo</span>
-            </div>
-            <div className="flex justify-between">
-              <span>Native Binaries</span>
-              <span className="text-slate-200 font-mono">WorkerRelay.exe & CEOAdmin.exe</span>
-            </div>
-          </div>
+          )}
         </div>
+      </header>
 
-        {/* Right Column: Screen Viewport & Guidance Console */}
-        <div className="lg:col-span-8 flex flex-col gap-4">
-          <div className="bg-[#0F172A]/80 border border-slate-800 rounded-2xl overflow-hidden flex flex-col flex-1 min-h-[580px] shadow-2xl">
-            {/* Viewport Header */}
-            <div className="bg-[#0B101E] px-5 py-3.5 border-b border-slate-800 flex items-center justify-between flex-wrap gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-3 h-3 rounded-full bg-emerald-500" />
-                <div>
-                  <h3 className="text-sm font-bold text-white">
-                    {activeWorker ? `${activeWorker.name} (${activeWorker.department})` : "CEO Observation Viewport"}
-                  </h3>
-                  <p className="text-xs text-slate-400">
-                    {activeWorker ? `Host: ${activeWorker.hostname} | Resolution: ${activeWorker.screenResolution}` : "Click any worker from the fleet roster to initiate real-time stream"}
-                  </p>
-                </div>
+      {/* 🧭 NAVIGATION TABS BAR */}
+      <nav className="bg-white border-b border-slate-200 px-2 sticky top-[85px] z-40 shadow-2xs">
+        <div className="max-w-7xl mx-auto flex items-center justify-between overflow-x-auto no-scrollbar gap-1 py-1">
+          <button
+            onClick={() => {
+              triggerHaptic();
+              setActiveTab("stream");
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+              activeTab === "stream"
+                ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <span>🖥️</span>
+            <span>Live Screen</span>
+          </button>
+
+          <button
+            onClick={() => {
+              triggerHaptic();
+              setActiveTab("files");
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+              activeTab === "files"
+                ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <span>📁</span>
+            <span>File Explorer</span>
+          </button>
+
+          <button
+            onClick={() => {
+              triggerHaptic();
+              setActiveTab("fleet");
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+              activeTab === "fleet"
+                ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <span>👥</span>
+            <span>Fleet ({workers.length})</span>
+          </button>
+
+          <button
+            onClick={() => {
+              triggerHaptic();
+              setActiveTab("cs");
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+              activeTab === "cs"
+                ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <span>📞</span>
+            <span>CS Logs</span>
+          </button>
+
+          <button
+            onClick={() => {
+              triggerHaptic();
+              setActiveTab("gps");
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+              activeTab === "gps"
+                ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <span>📍</span>
+            <span>GPS</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* 📱 TAB CONTENT AREA */}
+      <main className="flex-1 max-w-7xl w-full mx-auto p-2 sm:p-4">
+        {/* ========================================================================= */}
+        {/* TAB 1: LIVE SCREEN STREAMING & PRECISION REMOTE CONTROL                  */}
+        {/* ========================================================================= */}
+        {activeTab === "stream" && (
+          <div className="flex flex-col gap-3">
+            {/* Stream Control Header Card */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setStreamActive(!isStreaming)}
+                  disabled={!selectedWorkerId}
+                  className={`flex items-center gap-1.5 px-4 py-2 rounded-lg font-bold text-xs text-white shadow-sm transition-transform active:scale-95 ${
+                    isStreaming
+                      ? "bg-rose-600 hover:bg-rose-700 shadow-rose-500/20"
+                      : "bg-blue-600 hover:bg-blue-700 shadow-blue-500/20"
+                  } disabled:opacity-50`}
+                >
+                  <span>{isStreaming ? "⏹️ Stop Stream" : "🔴 Start Stream"}</span>
+                </button>
+
+                {isStreaming && (
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 text-xs font-mono font-bold">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                    <span>{fps} FPS</span>
+                  </div>
+                )}
               </div>
 
-              {activeWorker && (
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-mono px-2 py-1 rounded bg-slate-800 text-slate-300 border border-slate-700">
-                    {fps} FPS
-                  </span>
-                  {isStreaming ? (
-                    <button
-                      onClick={handleStopStream}
-                      className="text-xs font-bold px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white transition-colors"
-                    >
-                      Stop Stream
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => handleSelectWorker(activeWorker.workerId)}
-                      className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black transition-colors"
-                    >
-                      Resume Stream
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="text-right">
+                <span className="text-[11px] text-slate-500 block">
+                  Touch canvas to click worker PC
+                </span>
+                <span className="text-[10px] text-blue-600 font-medium">
+                  {selectedWorker ? selectedWorker.hostname : "No target selected"}
+                </span>
+              </div>
             </div>
 
-            {/* Viewport Body */}
-            <div className="flex-1 bg-black flex items-center justify-center relative overflow-hidden min-h-[380px]">
+            {/* Video Canvas Container */}
+            <div
+              ref={canvasContainerRef}
+              onClick={handleCanvasClick}
+              onTouchStart={handleCanvasClick}
+              className="relative w-full aspect-video bg-slate-900 rounded-xl overflow-hidden shadow-md flex items-center justify-center border border-slate-800 cursor-crosshair select-none"
+            >
               {currentFrame ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
+                  ref={imgRef}
                   src={currentFrame}
-                  alt="Worker Live Screen"
-                  className="w-full h-full object-contain select-none"
+                  alt="Live Worker Screen"
+                  className="w-full h-full object-contain pointer-events-none"
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    setFrameDimensions({ w: img.naturalWidth, h: img.naturalHeight });
+                  }}
                 />
               ) : (
-                <div className="text-center p-8 max-w-md">
-                  <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto mb-4 text-slate-600">
-                    <svg className="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                    </svg>
-                  </div>
-                  <h4 className="text-base font-semibold text-slate-300">
-                    {activeWorker ? "Awaiting Screen Stream..." : "No Active Screen Selected"}
-                  </h4>
-                  <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
-                    {activeWorker
-                      ? "The stream signal has been dispatched to the worker's workstation. Frames will render instantaneously as transmitted."
-                      : "Select a worker on the left or run CEOAdmin.exe on your desktop for dedicated multi-monitor viewing."}
+                <div className="text-center p-6 text-slate-400">
+                  <div className="text-4xl mb-2">🖥️</div>
+                  <p className="font-semibold text-sm text-slate-300">
+                    {isStreaming ? "Connecting to worker screen..." : "Screen Stream Idle"}
                   </p>
+                  <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                    {selectedWorkerId
+                      ? "Click 'Start Stream' above to begin real-time HD monitoring."
+                      : "Select an online worker from the dropdown to start."}
+                  </p>
+                </div>
+              )}
+
+              {/* Click Visual Ripple */}
+              {clickEffect && (
+                <div
+                  className="fixed w-8 h-8 -ml-4 -mt-4 border-2 border-red-500 rounded-full animate-ping pointer-events-none z-50 bg-red-500/20"
+                  style={{ left: clickEffect.x, top: clickEffect.y }}
+                />
+              )}
+
+              {/* Resolution / Status overlay */}
+              {currentFrame && (
+                <div className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/60 backdrop-blur-sm text-[10px] font-mono text-emerald-400 font-semibold pointer-events-none">
+                  LIVE • {frameDimensions ? `${frameDimensions.w}x${frameDimensions.h}` : "HD"}
                 </div>
               )}
             </div>
 
-            {/* CEO Guidance Console at bottom */}
-            {activeWorker && (
-              <div className="bg-[#0A0F1D] p-3.5 border-t border-slate-800 flex items-center gap-3">
-                <span className="text-xs font-bold uppercase tracking-wider text-emerald-400 whitespace-nowrap">
-                  CEO Guidance:
+            {/* Remote Keyboard Hotkeys Bar */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-xs text-slate-700 flex items-center gap-1">
+                  <span>⌨️</span> Remote Keyboard Console
                 </span>
+                <span className="text-[10px] text-slate-400">Dispatch keys to active window</span>
+              </div>
+
+              {/* Fast Key Buttons */}
+              <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
+                {[
+                  { label: "Enter", key: "enter" },
+                  { label: "Esc", key: "esc" },
+                  { label: "Tab", key: "tab" },
+                  { label: "Win ⊞", key: "win" },
+                  { label: "Back ⌫", key: "backspace" },
+                  { label: "Space", key: "space" },
+                  { label: "↑", key: "up" },
+                  { label: "↓", key: "down" },
+                  { label: "←", key: "left" },
+                  { label: "→", key: "right" },
+                ].map((item) => (
+                  <button
+                    key={item.label}
+                    onClick={() => sendRemoteKey(item.key)}
+                    disabled={!selectedWorkerId}
+                    className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 active:bg-blue-100 active:text-blue-700 text-slate-700 rounded-md font-mono text-xs font-semibold text-center border border-slate-200 transition-colors disabled:opacity-50"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Text Typing Dispatch */}
+              <div className="flex items-center gap-1.5 mt-1">
                 <input
                   type="text"
-                  value={guidanceText}
-                  onChange={(e) => setGuidanceText(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSendGuidance()}
-                  placeholder={`Instruct ${activeWorker.name} (e.g., 'Switch to client invoice view')...`}
-                  className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                  placeholder="Type words/phrases to write on worker PC..."
+                  value={remoteKeyText}
+                  onChange={(e) => setRemoteKeyText(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && sendRemoteText()}
+                  disabled={!selectedWorkerId}
+                  className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-1 focus:ring-blue-500"
                 />
                 <button
-                  onClick={handleSendGuidance}
-                  className="text-xs font-bold px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black transition-colors"
+                  onClick={sendRemoteText}
+                  disabled={!selectedWorkerId || !remoteKeyText.trim()}
+                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs shadow-xs transition-transform active:scale-95 disabled:opacity-50"
                 >
                   Send
                 </button>
               </div>
-            )}
+            </div>
+
+            {/* CEO Live Guidance Notepad Card */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-xs text-slate-700 flex items-center gap-1">
+                  <span>📝</span> Live CEO Guidance Notepad
+                </span>
+                <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isNotepadOpen}
+                    onChange={(e) => updateGuidance(guidanceText, e.target.checked)}
+                    className="rounded text-blue-600 focus:ring-blue-500"
+                  />
+                  <span className="font-semibold text-slate-600 text-[11px]">
+                    Pop-up Notepad on Worker PC
+                  </span>
+                </label>
+              </div>
+
+              <textarea
+                rows={2}
+                placeholder="Type real-time executive instructions or tasks for this worker..."
+                value={guidanceText}
+                onChange={(e) => updateGuidance(e.target.value, isNotepadOpen)}
+                className="w-full bg-amber-50/50 border border-amber-200 rounded-lg p-2.5 text-xs text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-1 focus:ring-amber-500"
+              />
+            </div>
           </div>
-        </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 2: REMOTE FILE EXPLORER (Exact CEOAdmin Replica)                      */}
+        {/* ========================================================================= */}
+        {activeTab === "files" && (
+          <div className="flex flex-col gap-3">
+            {/* Quick Shortcuts Bar (This PC, Documents, Downloads, Desktop, Recycle Bin) */}
+            <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                <button
+                  onClick={() => sendFileCommand("list_dir", "")}
+                  disabled={!selectedWorkerId || fileLoading}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                >
+                  <span>💻</span>
+                  <span>This PC</span>
+                </button>
+
+                <button
+                  onClick={() => sendFileCommand("quick_shortcut", "documents")}
+                  disabled={!selectedWorkerId || fileLoading}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                >
+                  <span>📄</span>
+                  <span>Documents</span>
+                </button>
+
+                <button
+                  onClick={() => sendFileCommand("quick_shortcut", "downloads")}
+                  disabled={!selectedWorkerId || fileLoading}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                >
+                  <span>⬇️</span>
+                  <span>Downloads</span>
+                </button>
+
+                <button
+                  onClick={() => sendFileCommand("quick_shortcut", "desktop")}
+                  disabled={!selectedWorkerId || fileLoading}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                >
+                  <span>🖥️</span>
+                  <span>Desktop</span>
+                </button>
+
+                <button
+                  onClick={() => sendFileCommand("quick_shortcut", "recycle_bin")}
+                  disabled={!selectedWorkerId || fileLoading}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                >
+                  <span>🗑️</span>
+                  <span>Recycle Bin</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Path & Navigation Controls */}
+            <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs flex items-center gap-2">
+              <button
+                onClick={() => sendFileCommand("up", currentPath)}
+                disabled={!selectedWorkerId || !currentPath || fileLoading}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50"
+                title="Go Up One Folder"
+              >
+                ⬆️ Up
+              </button>
+
+              <button
+                onClick={() => sendFileCommand("list_dir", currentPath)}
+                disabled={!selectedWorkerId || fileLoading}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50"
+                title="Refresh Current Folder"
+              >
+                🔄
+              </button>
+
+              {/* Current Path Bar */}
+              <div className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-700 truncate">
+                {currentPath || "This PC (Drives)"}
+              </div>
+
+              {/* Upload & New Folder Buttons */}
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                disabled={!selectedWorkerId || fileLoading}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs shadow-xs transition-transform active:scale-95 disabled:opacity-50 flex items-center gap-1"
+              >
+                <span>⬆️</span>
+                <span>Upload</span>
+              </button>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="hidden"
+                onChange={handleFileUpload}
+              />
+            </div>
+
+            {/* File Status / Loading Indicator */}
+            {fileStatus && (
+              <div className="px-3 py-1.5 bg-blue-50 border border-blue-200 text-blue-700 rounded-lg text-xs font-medium flex items-center justify-between">
+                <span>{fileStatus}</span>
+                {fileLoading && <span className="animate-spin text-sm">⏳</span>}
+              </div>
+            )}
+
+            {/* Directory Items Grid / Table */}
+            <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+              {fileItems.length === 0 ? (
+                <div className="text-center p-8 text-slate-400">
+                  <div className="text-3xl mb-1">📁</div>
+                  <p className="text-xs font-semibold text-slate-500">
+                    {fileLoading ? "Reading directory from worker PC..." : "Folder is empty or drives loading"}
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-[550px] overflow-y-auto">
+                  {fileItems.map((item, idx) => {
+                    const isDrive = !item.name.includes(".") && item.driveTotal !== undefined;
+                    const isSelected = selectedFile?.name === item.name;
+
+                    return (
+                      <div
+                        key={`${item.name}-${idx}`}
+                        onClick={() => {
+                          triggerHaptic();
+                          setSelectedFile(item);
+                        }}
+                        onDoubleClick={() => {
+                          if (item.isDir || isDrive) {
+                            sendFileCommand("open_dir", currentPath ? `${currentPath}\\${item.name}` : item.name);
+                          }
+                        }}
+                        className={`px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50 transition-colors cursor-pointer ${
+                          isSelected ? "bg-blue-50/70" : ""
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                          {/* File / Drive Icon */}
+                          <span className="text-lg shrink-0">
+                            {isDrive ? "💽" : item.isDir ? "📁" : item.isRecycleBinItem ? "🗑️" : "📄"}
+                          </span>
+
+                          <div className="min-w-0 flex-1">
+                            <span className="font-semibold text-xs text-slate-800 truncate block">
+                              {item.name}
+                            </span>
+                            {/* Drive capacity bar */}
+                            {isDrive && item.driveUsedPercent !== undefined && (
+                              <div className="flex items-center gap-2 mt-1">
+                                <div className="w-24 h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      item.driveUsedPercent > 85 ? "bg-rose-500" : "bg-blue-500"
+                                    }`}
+                                    style={{ width: `${item.driveUsedPercent}%` }}
+                                  />
+                                </div>
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  {item.driveUsedPercent}% used
+                                </span>
+                              </div>
+                            )}
+                            {item.isRecycleBinItem && item.originalPath && (
+                              <span className="text-[10px] text-slate-400 truncate block">
+                                Orig: {item.originalPath}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* File Size / Actions */}
+                        <div className="flex items-center gap-2 text-right shrink-0">
+                          {!item.isDir && !isDrive && (
+                            <span className="text-[11px] font-mono text-slate-500">
+                              {item.size > 1048576
+                                ? `${(item.size / 1048576).toFixed(1)} MB`
+                                : `${(item.size / 1024).toFixed(0)} KB`}
+                            </span>
+                          )}
+
+                          {/* Quick Action Buttons */}
+                          {item.isDir || isDrive ? (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                triggerHaptic();
+                                sendFileCommand("open_dir", currentPath ? `${currentPath}\\${item.name}` : item.name);
+                              }}
+                              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-semibold"
+                            >
+                              Open ➔
+                            </button>
+                          ) : item.isRecycleBinItem ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  sendFileCommand("recycle_restore", item.name);
+                                }}
+                                className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded text-[10px] font-bold"
+                              >
+                                Restore
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  sendFileCommand("recycle_delete", item.name);
+                                }}
+                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  sendFileCommand("download", `${currentPath}\\${item.name}`, { fileName: item.name });
+                                }}
+                                className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded text-[10px] font-bold"
+                                title="Download File"
+                              >
+                                ⬇️
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  sendFileCommand("run", `${currentPath}\\${item.name}`);
+                                }}
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded text-[10px] font-bold"
+                                title="Launch / Execute on Worker PC"
+                              >
+                                🚀
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  if (confirm(`Delete '${item.name}'?`)) {
+                                    sendFileCommand("delete", `${currentPath}\\${item.name}`);
+                                  }
+                                }}
+                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold"
+                                title="Delete"
+                              >
+                                🗑️
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 3: FLEET DEVICES LIST                                                */}
+        {/* ========================================================================= */}
+        {activeTab === "fleet" && (
+          <div className="flex flex-col gap-3">
+            {/* Fleet Header & Search */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
+              <input
+                type="text"
+                placeholder="Search fleet by name, dept, host, IP..."
+                value={fleetSearch}
+                onChange={(e) => setFleetSearch(e.target.value)}
+                className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-slate-800 placeholder-slate-400 flex-1 min-w-[200px] focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+              />
+
+              <button
+                onClick={handleClearInactive}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-600 rounded-lg text-xs font-semibold border border-slate-200 transition-colors"
+              >
+                🗑️ Clear Inactive
+              </button>
+            </div>
+
+            {/* Workers Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {filteredWorkers.map((w) => {
+                const isSelected = selectedWorkerId === w.workerId;
+                const isOnline = currentTime > 0 ? currentTime - w.lastPing <= 16000 : true;
+
+                return (
+                  <div
+                    key={w.workerId}
+                    className={`bg-white rounded-xl border p-3.5 shadow-xs transition-all ${
+                      isSelected
+                        ? "border-blue-500 ring-2 ring-blue-500/20"
+                        : "border-slate-200 hover:border-slate-300"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-10 h-10 rounded-lg bg-slate-100 flex items-center justify-center text-xl">
+                          {w.platform === "android" ? "📱" : "💻"}
+                        </div>
+                        <div>
+                          <h4 className="font-bold text-sm text-slate-900">{w.name}</h4>
+                          <span className="text-[11px] text-slate-500">{w.department || "Staff"}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col items-end">
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            w.status === "streaming"
+                              ? "bg-rose-50 text-rose-700 border border-rose-200"
+                              : isOnline
+                              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              : "bg-slate-100 text-slate-500"
+                          }`}
+                        >
+                          {w.status === "streaming" ? "🔴 STREAMING" : isOnline ? "🟢 ONLINE" : "⚪ IDLE"}
+                        </span>
+                        <span className="text-[10px] text-slate-400 mt-1 font-mono">
+                          {currentTime > 0 ? `${Math.round((currentTime - w.lastPing) / 1000)}s ago` : "recently"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-2 gap-2 text-xs border-t border-slate-100 pt-2 text-slate-600">
+                      <div>
+                        <span className="text-slate-400 text-[10px] block">HOSTNAME</span>
+                        <span className="font-mono font-medium truncate block">{w.hostname}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 text-[10px] block">RESOLUTION</span>
+                        <span className="font-mono font-medium">{w.screenResolution}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 text-[10px] block">IP ADDRESS</span>
+                        <span className="font-mono text-[11px]">{w.ip || "Direct"}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400 text-[10px] block">PLATFORM</span>
+                        <span className="capitalize font-medium">{w.platform || "Windows"}</span>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex items-center gap-2">
+                      <button
+                        onClick={() => {
+                          triggerHaptic();
+                          setSelectedWorkerId(w.workerId);
+                          setActiveTab("stream");
+                        }}
+                        className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                          isSelected
+                            ? "bg-blue-600 text-white shadow-xs"
+                            : "bg-slate-100 hover:bg-slate-200 text-slate-700"
+                        }`}
+                      >
+                        {isSelected ? "Active Target ✓" : "Select Device"}
+                      </button>
+
+                      <button
+                        onClick={() => {
+                          triggerHaptic();
+                          setSelectedWorkerId(w.workerId);
+                          setActiveTab("files");
+                        }}
+                        className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold"
+                      >
+                        Browse Files ➔
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 4: CUSTOMER SERVICE LOGS                                             */}
+        {/* ========================================================================= */}
+        {activeTab === "cs" && (
+          <div className="flex flex-col gap-3">
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-xs text-slate-800">Fleet Call & Support Logs</h3>
+                <p className="text-[10px] text-slate-500">Live sync from worker dialers and CRM</p>
+              </div>
+              <button
+                onClick={fetchCsLogs}
+                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold"
+              >
+                🔄 Refresh
+              </button>
+            </div>
+
+            <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+              {csLogs.length === 0 ? (
+                <div className="text-center p-8 text-slate-400 text-xs">
+                  No customer service logs recorded yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-[550px] overflow-y-auto">
+                  {csLogs.map((log) => (
+                    <div key={log.id} className="p-3 text-xs flex flex-col gap-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-800">
+                          {log.customerName} ({log.customerPhone})
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          {new Date(log.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px] text-slate-600">
+                        <span className="bg-slate-100 px-1.5 py-0.5 rounded font-mono">
+                          {log.workerName}
+                        </span>
+                        <span>•</span>
+                        <span className="capitalize">{log.type}</span>
+                        <span>•</span>
+                        <span className="capitalize font-semibold text-blue-600">{log.status}</span>
+                      </div>
+                      {log.notes && <p className="text-slate-500 mt-0.5 italic">{log.notes}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 5: FLEET GPS MAPS                                                    */}
+        {/* ========================================================================= */}
+        {activeTab === "gps" && (
+          <div className="flex flex-col gap-3">
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs">
+              <h3 className="font-bold text-xs text-slate-800">Worker Geolocation & Movement</h3>
+              <p className="text-[10px] text-slate-500">Real-time coordinates reported from mobile/desktop workers</p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {workers.map((w) => (
+                <div key={w.workerId} className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-col gap-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-xs text-slate-900">{w.name} ({w.hostname})</span>
+                    <span className="text-[10px] font-mono text-slate-400">{w.ip || "Direct"}</span>
+                  </div>
+
+                  {w.location ? (
+                    <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200 flex flex-col gap-1 text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Latitude:</span>
+                        <span className="font-mono font-bold">{w.location.latitude.toFixed(6)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Longitude:</span>
+                        <span className="font-mono font-bold">{w.location.longitude.toFixed(6)}</span>
+                      </div>
+                      <a
+                        href={`https://www.google.com/maps?q=${w.location.latitude},${w.location.longitude}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="mt-1 block text-center py-1.5 bg-blue-600 text-white rounded-md font-bold text-xs shadow-xs"
+                      >
+                        📍 Open in Google Maps ➔
+                      </a>
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-slate-50 rounded-lg text-center text-slate-400 text-xs italic">
+                      No GPS coordinates broadcasted yet.
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </main>
+
+      {/* 24/7 Keepalive Footer Bar */}
+      <footer className="mt-auto bg-white border-t border-slate-200 px-3 py-2 text-center text-[11px] text-slate-500">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-1">
+          <span>TeamScreen Relay • 24/7 Serverless Gateway</span>
+          <span className="font-mono text-emerald-600 font-semibold">
+            {pingStatus} • bot: @ceoadminappworkersrelaybot
+          </span>
+        </div>
+      </footer>
     </div>
   );
 }

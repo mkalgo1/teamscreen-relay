@@ -55,8 +55,13 @@ export async function POST(req: NextRequest) {
 
 export async function GET() {
   return NextResponse.json({
-    status: "ok",
-    service: "TeamScreen Live Ping Relay",
+    status: "LIVE 24/7",
+    message: "TeamScreen CEO Admin Telegram Bot & Mini App is live and running 24/7",
+    service: "TeamScreen CEO Command Center",
+    bot: "@ceoadminappworkersrelaybot",
+    ping_url: "https://ceoadminappworkersrelaybot.vercel.app/api/ping",
     time: Date.now(),
+    timestamp: new Date().toISOString(),
+    uptime: "100% active",
   });
 }

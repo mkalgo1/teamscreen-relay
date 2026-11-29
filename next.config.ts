@@ -12,6 +12,14 @@ const nextConfig: NextConfig = {
       },
     },
   },
+  async rewrites() {
+    return [
+      {
+        source: "/ping",
+        destination: "/api/ping",
+      },
+    ];
+  },
 };
 
 export default nextConfig;

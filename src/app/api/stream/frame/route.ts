@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { setFrame, getFrame } from "@/lib/store";
 
+const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
 
 // Worker uploads frame
 export async function POST(req: NextRequest) {
@@ -30,14 +31,29 @@ export async function GET(req: NextRequest) {
 
   const frameData = getFrame(workerId);
 
-  if (!frameData) {
-    return NextResponse.json({ ok: false, frame: null }, { status: 404 });
+  if (frameData) {
+    return NextResponse.json({
+      ok: true,
+      workerId: frameData.workerId,
+      frame: frameData.frame,
+      timestamp: frameData.timestamp,
+    });
   }
 
-  return NextResponse.json({
-    ok: true,
-    workerId: frameData.workerId,
-    frame: frameData.frame,
-    timestamp: frameData.timestamp,
-  });
+  // Fallback / proxy to primary relay if not stored on this instance
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1200);
+    const remoteRes = await fetch(
+      `${PRIMARY_RELAY}/api/stream/frame?workerId=${encodeURIComponent(workerId)}`,
+      { signal: controller.signal, cache: "no-store" }
+    );
+    clearTimeout(timeout);
+    if (remoteRes.ok) {
+      const data = await remoteRes.json();
+      return NextResponse.json(data);
+    }
+  } catch {}
+
+  return NextResponse.json({ ok: false, frame: null }, { status: 404 });
 }

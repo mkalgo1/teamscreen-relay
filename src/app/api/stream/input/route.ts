@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { queueInputEvent, popInputEvents } from "@/lib/store";
 
+const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
+
 // CEO dispatches input event (click, type, key)
 export async function POST(req: NextRequest) {
   try {
@@ -19,6 +21,15 @@ export async function POST(req: NextRequest) {
       text: typeof text === "string" ? text : undefined,
       key: typeof key === "string" ? key : undefined,
     });
+
+    // Forward to primary relay so worker polling either relay receives it
+    try {
+      fetch(`${PRIMARY_RELAY}/api/stream/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }).catch(() => {});
+    } catch {}
 
     return NextResponse.json({ ok: true, event });
   } catch (error) {

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { queueFileCommand, popFileCommands } from "@/lib/store";
 
+const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
+
 // CEO queues a file command (e.g. browse directory, upload file)
 export async function POST(req: NextRequest) {
   try {
@@ -20,6 +22,15 @@ export async function POST(req: NextRequest) {
       fileData: typeof fileData === "string" ? fileData : undefined,
       text: typeof text === "string" ? text : undefined,
     });
+
+    // Forward to primary relay as well
+    try {
+      fetch(`${PRIMARY_RELAY}/api/files/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }).catch(() => {});
+    } catch {}
 
     return NextResponse.json({ ok: true, command: cmd });
   } catch (error) {

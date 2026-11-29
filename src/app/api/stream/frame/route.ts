@@ -32,18 +32,28 @@ export async function GET(req: NextRequest) {
   const frameData = getFrame(workerId);
 
   if (frameData) {
-    return NextResponse.json({
-      ok: true,
-      workerId: frameData.workerId,
-      frame: frameData.frame,
-      timestamp: frameData.timestamp,
-    });
+    return new NextResponse(
+      JSON.stringify({
+        ok: true,
+        workerId: frameData.workerId,
+        frame: frameData.frame,
+        timestamp: frameData.timestamp,
+      }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+          "Pragma": "no-cache",
+        },
+      }
+    );
   }
 
   // Fallback / proxy to primary relay if not stored on this instance
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1200);
+    const timeout = setTimeout(() => controller.abort(), 1500);
     const remoteRes = await fetch(
       `${PRIMARY_RELAY}/api/stream/frame?workerId=${encodeURIComponent(workerId)}`,
       { signal: controller.signal, cache: "no-store" }
@@ -51,7 +61,14 @@ export async function GET(req: NextRequest) {
     clearTimeout(timeout);
     if (remoteRes.ok) {
       const data = await remoteRes.json();
-      return NextResponse.json(data);
+      return new NextResponse(JSON.stringify(data), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+          "Pragma": "no-cache",
+        },
+      });
     }
   } catch {}
 

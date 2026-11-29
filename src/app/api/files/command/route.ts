@@ -23,13 +23,17 @@ export async function POST(req: NextRequest) {
       text: typeof text === "string" ? text : undefined,
     });
 
-    // Forward to primary relay as well
+    // Forward to primary relay as well so worker polling either relay gets it
     try {
-      fetch(`${PRIMARY_RELAY}/api/files/command`, {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1800);
+      await fetch(`${PRIMARY_RELAY}/api/files/command`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      }).catch(() => {});
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
     } catch {}
 
     return NextResponse.json({ ok: true, command: cmd });

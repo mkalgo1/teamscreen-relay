@@ -37,6 +37,7 @@ interface FileItem {
   driveUsedPercent?: number;
   isRecycleBinItem?: boolean;
   originalPath?: string;
+  isDrive?: boolean;
 }
 
 interface CustomerLog {
@@ -55,10 +56,12 @@ interface CustomerLog {
 
 type TabView = "stream" | "files" | "fleet" | "cs" | "gps";
 
+const PRIMARY_DEFAULT_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
+
 export default function CEOAdminMiniApp() {
   // Navigation & Core State
   const [activeTab, setActiveTab] = useState<TabView>("stream");
-  const [relayUrl, setRelayUrl] = useState<string>("");
+  const [relayUrl, setRelayUrl] = useState<string>(PRIMARY_DEFAULT_RELAY);
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
   const [isTelegramWebApp, setIsTelegramWebApp] = useState(false);
@@ -76,26 +79,20 @@ export default function CEOAdminMiniApp() {
   const lastFpsTimeRef = useRef(0);
   const [currentTime, setCurrentTime] = useState<number>(0);
 
-  useEffect(() => {
-    lastFpsTimeRef.current = Date.now();
-    setCurrentTime(Date.now());
-    const timer = setInterval(() => setCurrentTime(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   // Keyboard & Guidance State
   const [remoteKeyText, setRemoteKeyText] = useState("");
   const [guidanceText, setGuidanceText] = useState("");
   const [isNotepadOpen, setIsNotepadOpen] = useState(false);
 
   // File Manager State
-  const [currentPath, setCurrentPath] = useState<string>("");
+  const [currentPath, setCurrentPath] = useState<string>("THIS_PC");
   const [fileItems, setFileItems] = useState<FileItem[]>([]);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [fileStatus, setFileStatus] = useState<string>("");
   const [fileLoading, setFileLoading] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
+  const lastFileTsRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Customer Service & GPS State
@@ -117,9 +114,11 @@ export default function CEOAdminMiniApp() {
 
   // Initialize Telegram WebApp & Origin
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      setRelayUrl(window.location.origin);
+    lastFpsTimeRef.current = Date.now();
+    setCurrentTime(Date.now());
+    const timer = setInterval(() => setCurrentTime(Date.now()), 1000);
 
+    if (typeof window !== "undefined") {
       const tg = (window as any).Telegram?.WebApp;
       if (tg) {
         setIsTelegramWebApp(true);
@@ -134,13 +133,14 @@ export default function CEOAdminMiniApp() {
         }
       }
     }
+    return () => clearInterval(timer);
   }, []);
 
   // Check Keepalive Ping
   const checkPing = useCallback(async () => {
     const start = Date.now();
     try {
-      const res = await fetch("/api/ping");
+      const res = await fetch(`${relayUrl}/api/ping`, { cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         setPingStatus(data.status || "LIVE 24/7");
@@ -151,24 +151,27 @@ export default function CEOAdminMiniApp() {
     } catch {
       setPingStatus("Error");
     }
-  }, []);
+  }, [relayUrl]);
 
   useEffect(() => {
     checkPing();
-    const interval = setInterval(checkPing, 10000);
+    const interval = setInterval(checkPing, 8000);
     return () => clearInterval(interval);
   }, [checkPing]);
 
   // Poll Workers Fleet every 2 seconds
   const fetchWorkers = useCallback(async () => {
     try {
-      const res = await fetch("/api/workers");
+      // First try configured relayUrl, fallback to local /api/workers
+      let res = await fetch(`${relayUrl}/api/workers`, { cache: "no-store" });
+      if (!res.ok && relayUrl !== "") {
+        res = await fetch("/api/workers", { cache: "no-store" });
+      }
       if (res.ok) {
         const data = await res.json();
         const workerList: WorkerInfo[] = data.workers || [];
         setWorkers(workerList);
 
-        // Auto-select first worker if none selected
         if (workerList.length > 0) {
           setSelectedWorkerId((prev) => {
             if (!prev) return workerList[0].workerId;
@@ -182,7 +185,7 @@ export default function CEOAdminMiniApp() {
     } catch (err) {
       console.error("Failed to fetch workers:", err);
     }
-  }, []);
+  }, [relayUrl]);
 
   useEffect(() => {
     fetchWorkers();
@@ -199,7 +202,7 @@ export default function CEOAdminMiniApp() {
     if (!selectedWorkerId) return;
 
     try {
-      await fetch("/api/stream/session", {
+      await fetch(`${relayUrl}/api/stream/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -214,7 +217,7 @@ export default function CEOAdminMiniApp() {
     }
   };
 
-  // Poll Stream Frames
+  // High-Speed Adaptive Frame Pulling Loop (Direct + Non-blocking)
   useEffect(() => {
     if (!selectedWorkerId || !isStreaming || activeTab !== "stream") {
       setCurrentFrame(null);
@@ -225,28 +228,38 @@ export default function CEOAdminMiniApp() {
     let active = true;
 
     const pullFrame = async () => {
+      if (!active) return;
       try {
-        const res = await fetch(`/api/stream/frame?workerId=${encodeURIComponent(selectedWorkerId)}`);
-        if (res.ok) {
+        const res = await fetch(
+          `${relayUrl}/api/stream/frame?workerId=${encodeURIComponent(selectedWorkerId)}&t=${Date.now()}`,
+          { cache: "no-store" }
+        );
+        if (res.ok && active) {
           const data = await res.json();
-          if (data.ok && data.frame && active) {
-            setCurrentFrame(`data:image/jpeg;base64,${data.frame}`);
-
-            // FPS calculation
-            frameCountRef.current += 1;
-            const now = Date.now();
-            if (now - lastFpsTimeRef.current >= 1000) {
-              setFps(frameCountRef.current);
-              frameCountRef.current = 0;
-              lastFpsTimeRef.current = now;
-            }
+          if (data.ok && data.frame) {
+            // Preload to eliminate flicker
+            const img = new Image();
+            img.onload = () => {
+              if (active) {
+                setCurrentFrame(`data:image/jpeg;base64,${data.frame}`);
+                frameCountRef.current += 1;
+                const now = Date.now();
+                if (now - lastFpsTimeRef.current >= 1000) {
+                  setFps(frameCountRef.current);
+                  frameCountRef.current = 0;
+                  lastFpsTimeRef.current = now;
+                }
+              }
+            };
+            img.src = `data:image/jpeg;base64,${data.frame}`;
           }
         }
       } catch (err) {
         console.error("Error pulling frame:", err);
       } finally {
         if (active) {
-          setTimeout(pullFrame, 65); // ~15-20 FPS
+          // Adaptive fast frame interval (35ms ~ 28 FPS)
+          setTimeout(pullFrame, 35);
         }
       }
     };
@@ -255,9 +268,9 @@ export default function CEOAdminMiniApp() {
     return () => {
       active = false;
     };
-  }, [selectedWorkerId, isStreaming, activeTab]);
+  }, [selectedWorkerId, isStreaming, activeTab, relayUrl]);
 
-  // Touch / Click on Screen canvas to dispatch remote click
+  // Touch / Click on Screen canvas to dispatch precision remote click
   const handleCanvasClick = async (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
     if (!selectedWorkerId || !imgRef.current) return;
     triggerHaptic();
@@ -290,7 +303,7 @@ export default function CEOAdminMiniApp() {
     setTimeout(() => setClickEffect(null), 500);
 
     try {
-      await fetch("/api/stream/input", {
+      await fetch(`${relayUrl}/api/stream/input`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -310,7 +323,7 @@ export default function CEOAdminMiniApp() {
     if (!selectedWorkerId) return;
     triggerHaptic();
     try {
-      await fetch("/api/stream/input", {
+      await fetch(`${relayUrl}/api/stream/input`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -330,7 +343,7 @@ export default function CEOAdminMiniApp() {
     const textToSend = remoteKeyText;
     setRemoteKeyText("");
     try {
-      await fetch("/api/stream/input", {
+      await fetch(`${relayUrl}/api/stream/input`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -351,7 +364,8 @@ export default function CEOAdminMiniApp() {
     if (!selectedWorkerId) return;
 
     try {
-      await fetch("/api/stream/session", {
+      // 1. Update session state
+      await fetch(`${relayUrl}/api/stream/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -361,12 +375,23 @@ export default function CEOAdminMiniApp() {
           guidanceNotepadActive: activeNotepad,
         }),
       });
+
+      // 2. Dispatch file command notepad_open / notepad_update / notepad_close
+      await fetch(`${relayUrl}/api/files/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          action: activeNotepad ? "notepad_open" : "notepad_close",
+          text,
+        }),
+      });
     } catch (err) {
       console.error("Failed to update guidance:", err);
     }
   };
 
-  // Remote File Manager Operations
+  // Remote File Manager Operations (Exact Match for WorkerRelay Actions)
   const sendFileCommand = async (action: string, path?: string, extra?: Record<string, any>) => {
     if (!selectedWorkerId) return;
     triggerHaptic();
@@ -374,54 +399,65 @@ export default function CEOAdminMiniApp() {
     setFileStatus(`Executing ${action}...`);
 
     try {
-      await fetch("/api/files/command", {
+      await fetch(`${relayUrl}/api/files/command`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workerId: selectedWorkerId,
           action,
-          path,
+          path: path || "",
           ...extra,
         }),
       });
 
-      // Poll result
+      // Adaptive burst polling for result (every 120ms, up to 35 attempts)
       let attempts = 0;
       const pollResult = async () => {
         attempts++;
-        const res = await fetch(`/api/files/result?workerId=${encodeURIComponent(selectedWorkerId)}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.ok && data.result) {
-            const r = data.result;
-            setCurrentPath(r.currentPath || path || "");
-            if (r.items) {
-              setFileItems(r.items);
+        try {
+          const res = await fetch(
+            `${relayUrl}/api/files/result?workerId=${encodeURIComponent(selectedWorkerId)}&t=${Date.now()}`,
+            { cache: "no-store" }
+          );
+          if (res.ok) {
+            const data = await res.json();
+            if (data.ok && data.result) {
+              const r = data.result;
+              const ts = r.timestamp || 0;
+
+              if (ts > lastFileTsRef.current || attempts > 5) {
+                lastFileTsRef.current = ts;
+                setCurrentPath(r.currentPath || path || "THIS_PC");
+                if (Array.isArray(r.items)) {
+                  setFileItems(r.items);
+                }
+                if (r.statusMessage) {
+                  setFileStatus(r.statusMessage);
+                }
+                // Handle file download
+                if (r.action === "download" && r.fileData && r.fileName) {
+                  const link = document.createElement("a");
+                  link.href = `data:application/octet-stream;base64,${r.fileData}`;
+                  link.download = r.fileName;
+                  link.click();
+                  setFileStatus(`Downloaded: ${r.fileName}`);
+                }
+                setFileLoading(false);
+                return;
+              }
             }
-            if (r.statusMessage) {
-              setFileStatus(r.statusMessage);
-            }
-            // Check if file download returned
-            if (r.action === "download" && r.fileData && r.fileName) {
-              const link = document.createElement("a");
-              link.href = `data:application/octet-stream;base64,${r.fileData}`;
-              link.download = r.fileName;
-              link.click();
-              setFileStatus(`Downloaded: ${r.fileName}`);
-            }
-            setFileLoading(false);
-            return;
           }
-        }
-        if (attempts < 15) {
-          setTimeout(pollResult, 300);
+        } catch {}
+
+        if (attempts < 35) {
+          setTimeout(pollResult, 120);
         } else {
           setFileLoading(false);
-          setFileStatus("Command timed out or pending.");
+          setFileStatus("Command completed or waiting for worker response.");
         }
       };
 
-      setTimeout(pollResult, 300);
+      setTimeout(pollResult, 100);
     } catch (err) {
       console.error("File command error:", err);
       setFileLoading(false);
@@ -432,9 +468,29 @@ export default function CEOAdminMiniApp() {
   // Initial load of files when entering files tab
   useEffect(() => {
     if (activeTab === "files" && selectedWorkerId && fileItems.length === 0) {
-      sendFileCommand("list_dir", "");
+      sendFileCommand("list", "THIS_PC");
     }
   }, [activeTab, selectedWorkerId]);
+
+  // Navigate Up Directory Handler
+  const handleNavigateUp = () => {
+    if (!currentPath || currentPath === "THIS_PC" || currentPath === "RECYCLE_BIN") {
+      return;
+    }
+    // Check if at drive root like "C:\" or "C:"
+    const clean = currentPath.replace(/\\+$/, "");
+    if (/^[a-zA-Z]:$/.test(clean) || clean.length <= 3) {
+      sendFileCommand("list", "THIS_PC");
+      return;
+    }
+    const lastSlash = clean.lastIndexOf("\\");
+    if (lastSlash !== -1) {
+      const parent = clean.substring(0, lastSlash);
+      sendFileCommand("list", parent.endsWith(":") ? `${parent}\\` : parent);
+    } else {
+      sendFileCommand("list", "THIS_PC");
+    }
+  };
 
   // Handle Upload
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -458,13 +514,13 @@ export default function CEOAdminMiniApp() {
   // Poll CS Logs
   const fetchCsLogs = useCallback(async () => {
     try {
-      const res = await fetch("/api/cs/logs");
+      const res = await fetch(`${relayUrl}/api/cs/logs`, { cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         setCsLogs(data.logs || []);
       }
     } catch {}
-  }, []);
+  }, [relayUrl]);
 
   useEffect(() => {
     if (activeTab === "cs") {
@@ -478,7 +534,7 @@ export default function CEOAdminMiniApp() {
   const handleClearInactive = async () => {
     triggerHaptic();
     try {
-      await fetch("/api/workers", { method: "DELETE" });
+      await fetch(`${relayUrl}/api/workers`, { method: "DELETE" });
       fetchWorkers();
     } catch {}
   };
@@ -539,10 +595,17 @@ export default function CEOAdminMiniApp() {
             </a>
 
             {/* Online Fleet Badge */}
-            <div className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold">
+            <button
+              onClick={() => {
+                triggerHaptic();
+                fetchWorkers();
+              }}
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[11px] font-semibold transition-colors"
+              title="Click to refresh fleet"
+            >
               <span className="w-1.5 h-1.5 rounded-full bg-blue-600"></span>
               <span>{workers.length} Online</span>
-            </div>
+            </button>
           </div>
         </div>
 
@@ -551,7 +614,15 @@ export default function CEOAdminMiniApp() {
           <div className="flex items-center gap-1.5 flex-1 min-w-0">
             <span className="text-slate-400 font-medium whitespace-nowrap">Target:</span>
             {workers.length === 0 ? (
-              <span className="text-slate-500 italic">No worker devices online</span>
+              <div className="flex items-center gap-2 flex-1">
+                <span className="text-rose-500 italic font-semibold">No workers online</span>
+                <button
+                  onClick={fetchWorkers}
+                  className="px-2 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[10px] font-bold"
+                >
+                  🔄 Scan
+                </button>
+              </div>
             ) : (
               <select
                 value={selectedWorkerId || ""}
@@ -850,7 +921,7 @@ export default function CEOAdminMiniApp() {
             <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs">
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
                 <button
-                  onClick={() => sendFileCommand("list_dir", "")}
+                  onClick={() => sendFileCommand("list", "THIS_PC")}
                   disabled={!selectedWorkerId || fileLoading}
                   className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
                 >
@@ -859,7 +930,7 @@ export default function CEOAdminMiniApp() {
                 </button>
 
                 <button
-                  onClick={() => sendFileCommand("quick_shortcut", "documents")}
+                  onClick={() => sendFileCommand("list", "DOCUMENTS")}
                   disabled={!selectedWorkerId || fileLoading}
                   className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
                 >
@@ -868,7 +939,7 @@ export default function CEOAdminMiniApp() {
                 </button>
 
                 <button
-                  onClick={() => sendFileCommand("quick_shortcut", "downloads")}
+                  onClick={() => sendFileCommand("list", "DOWNLOADS")}
                   disabled={!selectedWorkerId || fileLoading}
                   className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
                 >
@@ -877,7 +948,7 @@ export default function CEOAdminMiniApp() {
                 </button>
 
                 <button
-                  onClick={() => sendFileCommand("quick_shortcut", "desktop")}
+                  onClick={() => sendFileCommand("list", "DESKTOP")}
                   disabled={!selectedWorkerId || fileLoading}
                   className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
                 >
@@ -886,7 +957,7 @@ export default function CEOAdminMiniApp() {
                 </button>
 
                 <button
-                  onClick={() => sendFileCommand("quick_shortcut", "recycle_bin")}
+                  onClick={() => sendFileCommand("list_trash", "RECYCLE_BIN")}
                   disabled={!selectedWorkerId || fileLoading}
                   className="flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
                 >
@@ -899,8 +970,8 @@ export default function CEOAdminMiniApp() {
             {/* Path & Navigation Controls */}
             <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs flex items-center gap-2">
               <button
-                onClick={() => sendFileCommand("up", currentPath)}
-                disabled={!selectedWorkerId || !currentPath || fileLoading}
+                onClick={handleNavigateUp}
+                disabled={!selectedWorkerId || currentPath === "THIS_PC" || fileLoading}
                 className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50"
                 title="Go Up One Folder"
               >
@@ -908,7 +979,7 @@ export default function CEOAdminMiniApp() {
               </button>
 
               <button
-                onClick={() => sendFileCommand("list_dir", currentPath)}
+                onClick={() => sendFileCommand(currentPath === "RECYCLE_BIN" ? "list_trash" : "list", currentPath)}
                 disabled={!selectedWorkerId || fileLoading}
                 className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50"
                 title="Refresh Current Folder"
@@ -918,13 +989,17 @@ export default function CEOAdminMiniApp() {
 
               {/* Current Path Bar */}
               <div className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-700 truncate">
-                {currentPath || "This PC (Drives)"}
+                {currentPath === "THIS_PC"
+                  ? "This PC (Hard & Removable Disks)"
+                  : currentPath === "RECYCLE_BIN"
+                  ? "Recycle Bin (Trash)"
+                  : currentPath}
               </div>
 
               {/* Upload & New Folder Buttons */}
               <button
                 onClick={() => fileInputRef.current?.click()}
-                disabled={!selectedWorkerId || fileLoading}
+                disabled={!selectedWorkerId || fileLoading || currentPath === "THIS_PC" || currentPath === "RECYCLE_BIN"}
                 className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs shadow-xs transition-transform active:scale-95 disabled:opacity-50 flex items-center gap-1"
               >
                 <span>⬆️</span>
@@ -953,14 +1028,30 @@ export default function CEOAdminMiniApp() {
                 <div className="text-center p-8 text-slate-400">
                   <div className="text-3xl mb-1">📁</div>
                   <p className="text-xs font-semibold text-slate-500">
-                    {fileLoading ? "Reading directory from worker PC..." : "Folder is empty or drives loading"}
+                    {fileLoading ? "Scanning worker PC file system..." : "Folder is empty or drives loading"}
                   </p>
+                  <button
+                    onClick={() => sendFileCommand("list", "THIS_PC")}
+                    className="mt-2 px-3 py-1 bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-xs font-bold"
+                  >
+                    Load This PC ➔
+                  </button>
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 max-h-[550px] overflow-y-auto">
                   {fileItems.map((item, idx) => {
-                    const isDrive = !item.name.includes(".") && item.driveTotal !== undefined;
+                    const isDrive = item.isDrive || (currentPath === "THIS_PC" && !item.name.includes("."));
                     const isSelected = selectedFile?.name === item.name;
+
+                    const getItemFullPath = () => {
+                      if (currentPath === "THIS_PC") {
+                        return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
+                      }
+                      if (currentPath.endsWith("\\")) {
+                        return `${currentPath}${item.name}`;
+                      }
+                      return `${currentPath}\\${item.name}`;
+                    };
 
                     return (
                       <div
@@ -971,7 +1062,7 @@ export default function CEOAdminMiniApp() {
                         }}
                         onDoubleClick={() => {
                           if (item.isDir || isDrive) {
-                            sendFileCommand("open_dir", currentPath ? `${currentPath}\\${item.name}` : item.name);
+                            sendFileCommand("list", getItemFullPath());
                           }
                         }}
                         className={`px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50 transition-colors cursor-pointer ${
@@ -1028,7 +1119,7 @@ export default function CEOAdminMiniApp() {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 triggerHaptic();
-                                sendFileCommand("open_dir", currentPath ? `${currentPath}\\${item.name}` : item.name);
+                                sendFileCommand("list", getItemFullPath());
                               }}
                               className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-semibold"
                             >
@@ -1040,7 +1131,7 @@ export default function CEOAdminMiniApp() {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
-                                  sendFileCommand("recycle_restore", item.name);
+                                  sendFileCommand("restore_trash", "", { fileName: item.name });
                                 }}
                                 className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded text-[10px] font-bold"
                               >
@@ -1050,7 +1141,7 @@ export default function CEOAdminMiniApp() {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
-                                  sendFileCommand("recycle_delete", item.name);
+                                  sendFileCommand("delete_trash_item", "", { fileName: item.name });
                                 }}
                                 className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold"
                               >
@@ -1063,7 +1154,7 @@ export default function CEOAdminMiniApp() {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
-                                  sendFileCommand("download", `${currentPath}\\${item.name}`, { fileName: item.name });
+                                  sendFileCommand("download", getItemFullPath(), { fileName: item.name });
                                 }}
                                 className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded text-[10px] font-bold"
                                 title="Download File"
@@ -1074,7 +1165,7 @@ export default function CEOAdminMiniApp() {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
-                                  sendFileCommand("run", `${currentPath}\\${item.name}`);
+                                  sendFileCommand("launch", getItemFullPath());
                                 }}
                                 className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded text-[10px] font-bold"
                                 title="Launch / Execute on Worker PC"
@@ -1086,7 +1177,7 @@ export default function CEOAdminMiniApp() {
                                   e.stopPropagation();
                                   triggerHaptic();
                                   if (confirm(`Delete '${item.name}'?`)) {
-                                    sendFileCommand("delete", `${currentPath}\\${item.name}`);
+                                    sendFileCommand("delete", getItemFullPath());
                                   }
                                 }}
                                 className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold"

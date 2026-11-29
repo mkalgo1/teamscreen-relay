@@ -24,11 +24,15 @@ export async function POST(req: NextRequest) {
 
     // Forward to primary relay so worker polling either relay receives it
     try {
-      fetch(`${PRIMARY_RELAY}/api/stream/input`, {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1200);
+      await fetch(`${PRIMARY_RELAY}/api/stream/input`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      }).catch(() => {});
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
     } catch {}
 
     return NextResponse.json({ ok: true, event });

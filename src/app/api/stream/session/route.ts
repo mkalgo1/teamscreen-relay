@@ -30,11 +30,15 @@ export async function POST(req: NextRequest) {
 
     // Forward to primary relay as well so worker on either relay gets the command
     try {
-      fetch(`${PRIMARY_RELAY}/api/stream/session`, {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1800);
+      await fetch(`${PRIMARY_RELAY}/api/stream/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      }).catch(() => {});
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
     } catch {}
 
     return NextResponse.json({

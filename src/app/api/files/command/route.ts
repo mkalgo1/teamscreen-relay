@@ -23,18 +23,27 @@ export async function POST(req: NextRequest) {
       text: typeof text === "string" ? text : undefined,
     });
 
-    // Forward to primary relay as well so worker polling either relay gets it
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 1800);
-      await fetch(`${PRIMARY_RELAY}/api/files/command`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-    } catch {}
+    // Forward to primary relay only if not already on primary and not forwarded
+    const host = req.headers.get("host") || "";
+    const isAlreadyPrimary = host.includes("teamscreen-relay-mktradez");
+    const isForwarded = Boolean(req.headers.get("x-relay-forwarded"));
+
+    if (!isAlreadyPrimary && !isForwarded) {
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 1500);
+        await fetch(`${PRIMARY_RELAY}/api/files/command`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-relay-forwarded": "1",
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        clearTimeout(timeout);
+      } catch {}
+    }
 
     return NextResponse.json({ ok: true, command: cmd });
   } catch (error) {

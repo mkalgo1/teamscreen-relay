@@ -1315,10 +1315,12 @@ export default function CEOAdminMiniApp() {
 
                     const getItemFullPath = () => {
                       if (item.path) {
-                        return item.path.endsWith("\\") ? item.path : `${item.path}\\`;
+                        return (item.isDir || isDrive)
+                          ? (item.path.endsWith("\\") ? item.path : `${item.path}\\`)
+                          : item.path;
                       }
-                      const driveMatch = item.name.match(/\(([a-zA-Z]:)\)/);
-                      if (driveMatch) return `${driveMatch[1]}\\`;
+                      const driveMatch = item.name.match(/\(([a-zA-Z]):?\)/);
+                      if (driveMatch) return `${driveMatch[1].toUpperCase()}:\\`;
                       if (/^[a-zA-Z]:\\?$/.test(item.name)) return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
                       if (currentPath === "THIS_PC" || !currentPath) return item.name;
                       const cleanBase = currentPath.endsWith("\\") ? currentPath : `${currentPath}\\`;
@@ -1418,10 +1420,12 @@ export default function CEOAdminMiniApp() {
 
                     const getItemFullPath = () => {
                       if (item.path) {
-                        return item.path.endsWith("\\") ? item.path : `${item.path}\\`;
+                        return (item.isDir || isDrive)
+                          ? (item.path.endsWith("\\") ? item.path : `${item.path}\\`)
+                          : item.path;
                       }
-                      const driveMatch = item.name.match(/\(([a-zA-Z]:)\)/);
-                      if (driveMatch) return `${driveMatch[1]}\\`;
+                      const driveMatch = item.name.match(/\(([a-zA-Z]):?\)/);
+                      if (driveMatch) return `${driveMatch[1].toUpperCase()}:\\`;
                       if (/^[a-zA-Z]:\\?$/.test(item.name)) return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
                       if (currentPath === "THIS_PC" || !currentPath) return item.name;
                       const cleanBase = currentPath.endsWith("\\") ? currentPath : `${currentPath}\\`;

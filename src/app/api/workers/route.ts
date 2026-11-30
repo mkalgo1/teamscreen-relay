@@ -1,9 +1,9 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { getActiveWorkers, clearStaleWorkers, updateWorkerPing, WorkerInfo } from "@/lib/store";
 
 const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   const localWorkers = getActiveWorkers(16000);
   const workerMap = new Map<string, WorkerInfo>();
 
@@ -12,32 +12,39 @@ export async function GET() {
     workerMap.set(key, w);
   }
 
-  // Cross-sync with primary relay so workers on either deployment appear everywhere
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(`${PRIMARY_RELAY}/api/workers`, {
-      signal: controller.signal,
-      cache: "no-store",
-    });
-    clearTimeout(timeout);
+  // Cross-sync with primary relay only if not already primary and not forwarded
+  const host = req.headers.get("host") || "";
+  const isAlreadyPrimary = host.includes("teamscreen-relay-mktradez");
+  const isForwarded = Boolean(req.headers.get("x-relay-forwarded"));
 
-    if (res.ok) {
-      const data = await res.json();
-      const remoteWorkers: WorkerInfo[] = data.workers || [];
-      for (const rw of remoteWorkers) {
-        const key = (rw.hostname || rw.workerId).toLowerCase().trim();
-        const existing = workerMap.get(key);
-        if (!existing || (rw.lastPing && rw.lastPing > (existing.lastPing || 0))) {
-          workerMap.set(key, rw);
-          try {
-            updateWorkerPing(rw);
-          } catch {}
+  if (!isAlreadyPrimary && !isForwarded) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${PRIMARY_RELAY}/api/workers`, {
+        headers: { "x-relay-forwarded": "1" },
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      clearTimeout(timeout);
+
+      if (res.ok) {
+        const data = await res.json();
+        const remoteWorkers: WorkerInfo[] = data.workers || [];
+        for (const rw of remoteWorkers) {
+          const key = (rw.hostname || rw.workerId).toLowerCase().trim();
+          const existing = workerMap.get(key);
+          if (!existing || (rw.lastPing && rw.lastPing > (existing.lastPing || 0))) {
+            workerMap.set(key, rw);
+            try {
+              updateWorkerPing(rw);
+            } catch {}
+          }
         }
       }
+    } catch (err) {
+      // Continue if remote relay is unreachable
     }
-  } catch (err) {
-    // Continue if remote relay is unreachable
   }
 
   const merged = Array.from(workerMap.values()).sort((a, b) => b.lastPing - a.lastPing);

@@ -25,6 +25,15 @@ html, body {
 button, a, input, select, textarea, [role="button"] {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}
+
+/* Fix iOS Safari / Telegram webview double-tap requirement on hover elements */
+@media (hover: none) and (pointer: coarse) {
+  *:hover {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* Custom scrollbar for sleek look */

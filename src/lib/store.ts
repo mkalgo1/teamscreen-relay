@@ -92,7 +92,11 @@ export interface FileResult {
   currentPath: string;
   items?: FileItem[];
   fileName?: string;
-  fileData?: string; // Base64 for downloaded files
+  fileData?: string; // Base64 for downloaded files or image previews
+  fileType?: "image" | "text" | "pdf" | "document" | string;
+  mimeType?: string;
+  textContent?: string;
+  fileSize?: number;
   statusMessage?: string;
   success?: boolean;
   timestamp: number;

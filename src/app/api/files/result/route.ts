@@ -7,19 +7,36 @@ const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { workerId, action, currentPath, items, fileName, fileData, statusMessage, success } = body;
+    const {
+      workerId,
+      action,
+      currentPath,
+      items,
+      fileName,
+      fileData,
+      fileType,
+      mimeType,
+      textContent,
+      fileSize,
+      statusMessage,
+      success,
+    } = body;
 
-    if (!workerId || !currentPath) {
-      return NextResponse.json({ error: "workerId and currentPath required" }, { status: 400 });
+    if (!workerId) {
+      return NextResponse.json({ error: "workerId required" }, { status: 400 });
     }
 
     setFileResult({
       workerId,
       action,
-      currentPath,
+      currentPath: currentPath || "",
       items: Array.isArray(items) ? items : [],
       fileName,
       fileData,
+      fileType,
+      mimeType,
+      textContent,
+      fileSize,
       statusMessage,
       success,
       timestamp: Date.now(),

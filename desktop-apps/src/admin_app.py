@@ -90,6 +90,7 @@ class CEOAdminApp(ctk.CTk):
         self.last_file_sync_time = 0
         self.cached_cs_logs = []
         self.file_clipboard = None # {"path": str, "name": str, "op": "copy" | "cut", "isDir": bool}
+        self.file_view_mode = "list" # "list" or "grid"
         self._guidance_typing_timer = None
 
         # Live Interactive Notepad Guidance State
@@ -473,6 +474,55 @@ class CEOAdminApp(ctk.CTk):
         self.ceo_mic_btn.pack(side="left", padx=4)
         self.ceo_mic_btn.configure(state="disabled")
 
+        # 7. Remote Power Management (Sleep, Reboot, Power Off)
+        self.sleep_btn = ctk.CTkButton(
+            sab_right,
+            text="🌙 Sleep",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color="#EEF2FF",
+            hover_color="#E0E7FF",
+            text_color="#4338CA",
+            border_color="#C7D2FE",
+            border_width=1,
+            width=70,
+            height=32,
+            command=lambda: self.confirm_and_send_power("sleep")
+        )
+        self.sleep_btn.pack(side="left", padx=3)
+        self.sleep_btn.configure(state="disabled")
+
+        self.reboot_btn = ctk.CTkButton(
+            sab_right,
+            text="🔄 Reboot",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color="#FEF3C7",
+            hover_color="#FDE68A",
+            text_color="#B45309",
+            border_color="#FCD34D",
+            border_width=1,
+            width=75,
+            height=32,
+            command=lambda: self.confirm_and_send_power("restart")
+        )
+        self.reboot_btn.pack(side="left", padx=3)
+        self.reboot_btn.configure(state="disabled")
+
+        self.shutdown_btn = ctk.CTkButton(
+            sab_right,
+            text="🛑 Power Off",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color="#FFF1F2",
+            hover_color="#FFE4E6",
+            text_color="#BE123C",
+            border_color="#FECDD3",
+            border_width=1,
+            width=85,
+            height=32,
+            command=lambda: self.confirm_and_send_power("shutdown")
+        )
+        self.shutdown_btn.pack(side="left", padx=3)
+        self.shutdown_btn.configure(state="disabled")
+
         self.canvas_frame = ctk.CTkFrame(self.stream_view_frame, fg_color="#0F172A", border_color="#E2E8F0", border_width=1, corner_radius=10)
         self.canvas_frame.pack(fill="both", expand=True)
 
@@ -698,6 +748,20 @@ class CEOAdminApp(ctk.CTk):
             command=self.empty_recycle_bin
         )
         self.empty_trash_btn.pack(side="left", padx=4, pady=6)
+
+        self.view_mode_btn = ctk.CTkButton(
+            fm_actions_bar,
+            text="⊞ Grid / Photos",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color="#F1F5F9",
+            hover_color="#E2E8F0",
+            text_color="#334155",
+            border_color="#CBD5E1",
+            border_width=1,
+            width=115,
+            command=self.toggle_file_view_mode
+        )
+        self.view_mode_btn.pack(side="left", padx=4, pady=6)
 
         self.fm_status_lbl = ctk.CTkLabel(
             fm_actions_bar,
@@ -1533,6 +1597,9 @@ class CEOAdminApp(ctk.CTk):
             self.autostart_btn.configure(state="normal")
             self.worker_mic_btn.configure(state="normal")
             self.ceo_mic_btn.configure(state="normal")
+            self.sleep_btn.configure(state="normal")
+            self.reboot_btn.configure(state="normal")
+            self.shutdown_btn.configure(state="normal")
             self.guidance_toggle_btn.configure(state="normal")
             self.guidance_send_btn.configure(state="normal")
 
@@ -1842,7 +1909,17 @@ class CEOAdminApp(ctk.CTk):
         drive_path = item_info.get("path")
 
         if is_drive or (drive_path and self.worker_current_path in ("THIS_PC", "MY_COMPUTER")):
-            self.request_browse_folder(drive_path)
+            self.request_browse_folder(drive_path if drive_path else name)
+            return
+
+        import re
+        drive_match = re.search(r'\(([A-Za-z]:)\)', name)
+        if drive_match:
+            self.request_browse_folder(f"{drive_match.group(1)}\\")
+            return
+
+        if self.worker_current_path in ("THIS_PC", "MY_COMPUTER"):
+            self.request_browse_folder(name)
             return
 
         target_path = os.path.join(self.worker_current_path, name)
@@ -1850,15 +1927,19 @@ class CEOAdminApp(ctk.CTk):
         if is_dir:
             self.request_browse_folder(target_path)
         else:
-            # Direct prompt to download or launch on worker
-            choice = messagebox.askyesnocancel(
-                "Open Worker File",
-                f"File: {name}\n\n• Click 'Yes' to Download & View on your CEO PC\n• Click 'No' to Launch on Worker's screen\n• Click 'Cancel' to abort"
-            )
-            if choice is True:
-                self.download_file_direct(target_path, name)
-            elif choice is False:
-                self.launch_file_direct(target_path)
+            # High speed in-app preview for images & text without downloading
+            ext = os.path.splitext(name)[1].lower()
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".txt", ".log", ".json", ".py", ".md", ".csv"):
+                self.request_file_preview(name, target_path)
+            else:
+                choice = messagebox.askyesnocancel(
+                    "Open Worker File",
+                    f"File: {name}\n\n• Click 'Yes' to In-App Preview / Inspect\n• Click 'No' to Launch on Worker Screen\n• Click 'Cancel' to abort"
+                )
+                if choice is True:
+                    self.request_file_preview(name, target_path)
+                elif choice is False:
+                    self.launch_file_direct(target_path)
 
     def send_file_to_worker(self):
         if not self.selected_worker_id:
@@ -2018,8 +2099,10 @@ class CEOAdminApp(ctk.CTk):
                             if ts > self.last_file_sync_time:
                                 self.last_file_sync_time = ts
                                 
-                                # Check if a downloaded file arrived
-                                if action == "download" and file_data and file_name:
+                                # Check if a preview or downloaded file arrived
+                                if action == "preview":
+                                    self.after(0, self.show_in_app_preview, res)
+                                elif action == "download" and file_data and file_name:
                                     self.after(0, self.handle_received_file_download, file_name, file_data)
                                 elif action in ("list", "upload", "delete", "mkdir", "copy", "move", "list_trash", "empty_trash", "restore_trash", "delete_trash_item") or items:
                                     if cur_path:
@@ -2072,11 +2155,155 @@ class CEOAdminApp(ctk.CTk):
         """Navigates into clicked folder or drive on worker's PC"""
         if explicit_path:
             self.request_browse_folder(explicit_path)
-        elif self.worker_current_path in ("THIS_PC", "MY_COMPUTER"):
+            return
+
+        import re
+        drive_match = re.search(r'\(([A-Za-z]:)\)', folder_name)
+        if drive_match:
+            self.request_browse_folder(f"{drive_match.group(1)}\\")
+            return
+
+        if self.worker_current_path in ("THIS_PC", "MY_COMPUTER"):
             self.request_browse_folder(folder_name)
         else:
             full_path = os.path.join(self.worker_current_path, folder_name)
             self.request_browse_folder(full_path)
+
+    def confirm_and_send_power(self, action):
+        """Confirms and dispatches remote power management command to worker PC"""
+        if not self.selected_worker_id:
+            messagebox.showinfo("Select Worker", "Please select an active worker first.")
+            return
+
+        titles = {
+            "shutdown": "Confirm Remote Shutdown",
+            "restart": "Confirm Remote Reboot",
+            "sleep": "Confirm Remote Sleep Mode"
+        }
+        prompts = {
+            "shutdown": "Are you sure you want to SHUT DOWN the worker PC remotely?\n\nThe worker computer will turn off completely.",
+            "restart": "Are you sure you want to REBOOT the worker PC remotely?\n\nThe worker computer will restart immediately.",
+            "sleep": "Are you sure you want to put the worker PC into SLEEP MODE remotely?\n\nThe worker computer will enter sleep mode."
+        }
+        if messagebox.askyesno(titles.get(action, "Confirm"), prompts.get(action, "Proceed?")):
+            payload = {
+                "workerId": self.selected_worker_id,
+                "action": action
+            }
+            threading.Thread(target=self._post_file_command, args=(payload,), daemon=True).start()
+            self.fm_status_lbl.configure(text=f"Power command '{action.upper()}' dispatched to worker PC.", text_color="#F59E0B")
+
+    def toggle_file_view_mode(self):
+        """Toggles between classic list view and grid/photo tiles view"""
+        self.file_view_mode = "grid" if self.file_view_mode == "list" else "list"
+        btn_text = "☰ List View" if self.file_view_mode == "grid" else "⊞ Grid / Photos"
+        self.view_mode_btn.configure(text=btn_text)
+        self.update_files_ui(self.worker_current_path, self.worker_files)
+
+    def request_file_preview(self, file_name, full_path):
+        """Requests high-speed in-app preview from worker PC without downloading"""
+        if not self.selected_worker_id:
+            return
+        self.fm_status_lbl.configure(text=f"Loading in-app preview for '{file_name}' from worker...", text_color="#38BDF8")
+        payload = {
+            "workerId": self.selected_worker_id,
+            "action": "preview",
+            "path": full_path
+        }
+        self.rapid_poll_until = time.time() + 3.0
+        threading.Thread(target=self._post_file_command, args=(payload,), daemon=True).start()
+
+    def show_in_app_preview(self, res):
+        """Displays in-app viewer dialog for photos or text files without downloading"""
+        file_name = res.get("fileName", "Worker File")
+        file_type = res.get("fileType", "file")
+        file_data = res.get("fileData")
+        text_content = res.get("textContent")
+        file_size = res.get("fileSize", 0)
+
+        preview_win = ctk.CTkToplevel(self)
+        preview_win.title(f"In-App Preview: {file_name}")
+        preview_win.geometry("780x620")
+        preview_win.minsize(500, 400)
+        preview_win.attributes("-topmost", True)
+        preview_win.configure(fg_color="#F8FAFC")
+
+        # Top Bar
+        top_bar = ctk.CTkFrame(preview_win, fg_color="#FFFFFF", height=50, corner_radius=0, border_color="#E2E8F0", border_width=1)
+        top_bar.pack(fill="x", side="top")
+
+        icon_str = "🖼️" if file_type == "image" else ("📄" if file_type == "text" else "📑")
+        title_lbl = ctk.CTkLabel(
+            top_bar,
+            text=f"{icon_str}  {file_name}  ({file_size/1024:.1f} KB)",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color="#0F172A"
+        )
+        title_lbl.pack(side="left", padx=16, pady=10)
+
+        # Download button if CEO wants to save
+        def _save_file():
+            if file_data:
+                self.handle_received_file_download(file_name, file_data)
+                messagebox.showinfo("Saved", f"File saved to:\n{os.path.join(self.received_files_dir, file_name)}")
+            elif text_content:
+                save_p = os.path.join(self.received_files_dir, file_name)
+                with open(save_p, "w", encoding="utf-8", errors="replace") as f:
+                    f.write(text_content)
+                messagebox.showinfo("Saved", f"File saved to:\n{save_p}")
+
+        dl_btn = ctk.CTkButton(
+            top_bar,
+            text="⬇️ Download to Disk",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            text_color="#FFFFFF",
+            width=140,
+            height=30,
+            command=_save_file
+        )
+        dl_btn.pack(side="right", padx=12, pady=10)
+
+        # Content area
+        content_frame = ctk.CTkFrame(preview_win, fg_color="#F8FAFC")
+        content_frame.pack(fill="both", expand=True, padx=12, pady=12)
+
+        if file_type == "image" and file_data:
+            try:
+                raw_bytes = base64.b64decode(file_data)
+                pil_img = Image.open(BytesIO(raw_bytes))
+                
+                # Fit image nicely within bounds
+                max_w, max_h = 740, 520
+                pil_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+                
+                ctk_img = ctk.CTkImage(light_image=pil_img, size=pil_img.size)
+                img_lbl = ctk.CTkLabel(content_frame, text="", image=ctk_img)
+                img_lbl.image = ctk_img
+                img_lbl.pack(expand=True)
+            except Exception as e:
+                err_lbl = ctk.CTkLabel(content_frame, text=f"Could not render image: {e}", text_color="#EF4444")
+                err_lbl.pack(expand=True)
+        elif file_type == "text" or text_content:
+            txt_box = ctk.CTkTextbox(
+                content_frame,
+                font=ctk.CTkFont(family="Consolas", size=12),
+                fg_color="#0F172A",
+                text_color="#34D399",
+                wrap="none"
+            )
+            txt_box.pack(fill="both", expand=True)
+            txt_box.insert("1.0", text_content or "(Empty file)")
+            txt_box.configure(state="disabled")
+        else:
+            info_lbl = ctk.CTkLabel(
+                content_frame,
+                text=f"Direct inspection loaded for {file_name}.\nUse 'Download to Disk' to open with native desktop application.",
+                font=ctk.CTkFont(size=12),
+                text_color="#64748B"
+            )
+            info_lbl.pack(expand=True)
 
     def download_and_view_direct(self, file_name):
         """Downloads file and opens it in default viewer on CEO PC"""
@@ -2268,6 +2495,7 @@ class CEOAdminApp(ctk.CTk):
 
     def update_files_ui(self, current_path, items, status_msg=""):
         self.worker_current_path = current_path
+        self.worker_files = items
         self.fm_path_entry.delete(0, "end")
         if current_path == "RECYCLE_BIN":
             display_path = "Recycle Bin (Trash)"
@@ -2299,6 +2527,123 @@ class CEOAdminApp(ctk.CTk):
 
         is_this_pc = current_path in ("THIS_PC", "MY_COMPUTER")
         is_recycle = (current_path == "RECYCLE_BIN")
+
+        if self.file_view_mode == "grid":
+            # ⊞ PHOTO / GRID VIEW (Cards layout)
+            grid_frame = ctk.CTkFrame(self.files_scroll, fg_color="transparent")
+            grid_frame.pack(fill="both", expand=True, padx=4, pady=4)
+
+            cols = 4
+            for idx, item in enumerate(items):
+                r = idx // cols
+                c = idx % cols
+
+                name = item.get("name", "")
+                is_dir = item.get("isDir", False)
+                is_drive = item.get("isDrive", False) or is_this_pc
+                drive_path = item.get("path", "")
+                size_bytes = item.get("size", 0)
+
+                ext = os.path.splitext(name)[1].lower()
+                is_image = ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".ico")
+
+                if is_drive:
+                    card_icon = "💽"
+                    badge_txt = "DRIVE"
+                    badge_bg = "#DBEAFE"
+                    badge_fg = "#1E40AF"
+                elif is_dir:
+                    card_icon = "📁"
+                    badge_txt = "FOLDER"
+                    badge_bg = "#FEF3C7"
+                    badge_fg = "#92400E"
+                elif is_image:
+                    card_icon = "🖼️"
+                    badge_txt = "PHOTO"
+                    badge_bg = "#DCFCE7"
+                    badge_fg = "#166534"
+                elif ext in (".pdf", ".docx", ".txt", ".xlsx"):
+                    card_icon = "📑"
+                    badge_txt = ext[1:].upper()
+                    badge_bg = "#F3E8FF"
+                    badge_fg = "#6B21A8"
+                else:
+                    card_icon = "📄"
+                    badge_txt = "FILE"
+                    badge_bg = "#F1F5F9"
+                    badge_fg = "#475569"
+
+                card = ctk.CTkFrame(grid_frame, fg_color="#FFFFFF", border_color="#E2E8F0", border_width=1, corner_radius=8, width=170, height=140)
+                card.grid(row=r, column=c, padx=6, pady=6, sticky="nsew")
+                card.pack_propagate(False)
+
+                top_bar = ctk.CTkFrame(card, fg_color="transparent")
+                top_bar.pack(fill="x", padx=6, pady=(6, 2))
+
+                b_lbl = ctk.CTkLabel(top_bar, text=badge_txt, font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"), fg_color=badge_bg, text_color=badge_fg, corner_radius=4)
+                b_lbl.pack(side="right")
+
+                icon_lbl = ctk.CTkLabel(top_bar, text=card_icon, font=ctk.CTkFont(size=22))
+                icon_lbl.pack(side="left")
+
+                disp_name = name if len(name) <= 16 else name[:14] + ".."
+                name_lbl = ctk.CTkLabel(card, text=disp_name, font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color="#1E293B")
+                name_lbl.pack(padx=6, pady=(2, 0), anchor="w")
+
+                sz_txt = f"{size_bytes/1024:.0f} KB" if size_bytes > 0 else ("<DIR>" if is_dir else "")
+                sz_lbl = ctk.CTkLabel(card, text=sz_txt, font=ctk.CTkFont(size=10), text_color="#94A3B8")
+                sz_lbl.pack(padx=6, pady=0, anchor="w")
+
+                act_bar = ctk.CTkFrame(card, fg_color="transparent")
+                act_bar.pack(fill="x", side="bottom", padx=6, pady=6)
+
+                if is_dir or is_drive:
+                    q_btn = ctk.CTkButton(
+                        act_bar,
+                        text="📂 Open",
+                        font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+                        fg_color="#EFF6FF",
+                        hover_color="#DBEAFE",
+                        text_color="#2563EB",
+                        border_color="#93C5FD",
+                        border_width=1,
+                        height=24,
+                        command=lambda nm=name, p=drive_path: self.open_folder_direct(nm, explicit_path=p)
+                    )
+                    q_btn.pack(fill="x")
+                else:
+                    v_btn = ctk.CTkButton(
+                        act_bar,
+                        text="👁️ View",
+                        font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+                        fg_color="#ECFDF5",
+                        hover_color="#D1FAE5",
+                        text_color="#059669",
+                        border_color="#6EE7B7",
+                        border_width=1,
+                        height=24,
+                        command=lambda nm=name: self.request_file_preview(nm, os.path.join(self.worker_current_path, nm))
+                    )
+                    v_btn.pack(side="left", fill="x", expand=True, padx=(0, 2))
+
+                    d_btn = ctk.CTkButton(
+                        act_bar,
+                        text="⬇️",
+                        font=ctk.CTkFont(family="Segoe UI", size=10),
+                        fg_color="#EFF6FF",
+                        hover_color="#DBEAFE",
+                        text_color="#2563EB",
+                        border_color="#93C5FD",
+                        border_width=1,
+                        width=28,
+                        height=24,
+                        command=lambda nm=name: self.download_file_direct(os.path.join(self.worker_current_path, nm), nm)
+                    )
+                    d_btn.pack(side="right")
+
+                card.bind("<Button-1>", lambda e, it=item, r=card: self.select_file_item(it, r))
+                card.bind("<Double-Button-1>", lambda e, it=item: self.on_item_double_click(it))
+            return
 
         for item in items:
             name = item.get("name", "")
@@ -2390,7 +2735,7 @@ class CEOAdminApp(ctk.CTk):
                     width=95,
                     height=26,
                     corner_radius=4,
-                    command=lambda dp=drive_path: self.request_browse_folder(dp)
+                    command=lambda dp=drive_path, nm=name: self.open_folder_direct(nm, explicit_path=dp)
                 )
                 open_btn.pack(side="right", padx=(2, 6), pady=5)
 
@@ -2445,7 +2790,7 @@ class CEOAdminApp(ctk.CTk):
                 cp_btn.pack(side="right", padx=2, pady=5)
 
                 if is_dir:
-                    view_btn = ctk.CTkButton(
+                    open_dir_btn = ctk.CTkButton(
                         row,
                         text="📂 Open",
                         font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
@@ -2459,6 +2804,7 @@ class CEOAdminApp(ctk.CTk):
                         corner_radius=4,
                         command=lambda nm=name: self.open_folder_direct(nm)
                     )
+                    open_dir_btn.pack(side="right", padx=2, pady=5)
                 else:
                     view_btn = ctk.CTkButton(
                         row,
@@ -2472,9 +2818,25 @@ class CEOAdminApp(ctk.CTk):
                         width=66,
                         height=26,
                         corner_radius=4,
-                        command=lambda nm=name: self.download_and_view_direct(nm)
+                        command=lambda nm=name: self.request_file_preview(nm, os.path.join(self.worker_current_path, nm))
                     )
-                view_btn.pack(side="right", padx=2, pady=5)
+                    view_btn.pack(side="right", padx=2, pady=5)
+
+                    dl_file_btn = ctk.CTkButton(
+                        row,
+                        text="⬇️",
+                        font=ctk.CTkFont(family="Segoe UI", size=11),
+                        fg_color="#EFF6FF",
+                        hover_color="#DBEAFE",
+                        text_color="#2563EB",
+                        border_color="#93C5FD",
+                        border_width=1,
+                        width=32,
+                        height=26,
+                        corner_radius=4,
+                        command=lambda nm=name: self.download_file_direct(os.path.join(self.worker_current_path, nm), nm)
+                    )
+                    dl_file_btn.pack(side="right", padx=2, pady=5)
 
             size_label_width = 160 if is_drive else 65
             size_lbl = ctk.CTkLabel(

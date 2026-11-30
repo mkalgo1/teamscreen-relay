@@ -321,9 +321,11 @@ class BackgroundWorkerAgent:
                     self.worker_mic_active = bool(worker_mic)
                     self.ceo_mic_active = bool(ceo_mic)
 
-                    # Live Interactive Guidance Notepad Control
+                    # Live Interactive Guidance Notepad Control (Synchronized)
                     if notepad_active and not self.guidance_notepad_active:
                         self.start_live_notepad(guidance)
+                    elif not notepad_active and self.guidance_notepad_active:
+                        self.stop_live_notepad()
                     elif self.guidance_notepad_active and guidance and guidance != self.last_guidance_text:
                         self.update_live_notepad(guidance)
 
@@ -526,6 +528,10 @@ class BackgroundWorkerAgent:
                             self.update_live_notepad(cmd_text)
                         elif action == "notepad_close":
                             self.stop_live_notepad()
+                        elif action == "preview":
+                            self.handle_preview_file(req_path, result_url)
+                        elif action in ("shutdown", "restart", "sleep"):
+                            self.handle_power_command(action, result_url)
                         elif action == "autostart":
                             self.handle_autostart_command(result_url)
 
@@ -704,11 +710,12 @@ class BackgroundWorkerAgent:
                 pass
 
     def handle_launch_file(self, file_path, result_url):
-        """Physically opens the file on the worker's PC with default application"""
+        """Physically opens the file on the worker's PC with default application safely without cmd popup"""
         try:
-            if os.path.exists(file_path):
-                os.startfile(file_path)
-                status_msg = f"Opened '{os.path.basename(file_path)}' on worker PC"
+            resolved = self.resolve_path(file_path)
+            if os.path.exists(resolved):
+                os.startfile(resolved)
+                status_msg = f"Opened '{os.path.basename(resolved)}' on worker PC"
                 success = True
             else:
                 status_msg = f"Cannot open: file does not exist ({file_path})"
@@ -720,7 +727,7 @@ class BackgroundWorkerAgent:
         payload = {
             "workerId": self.worker_id,
             "action": "launch",
-            "currentPath": os.path.dirname(file_path) if os.path.exists(file_path) else "",
+            "currentPath": os.path.dirname(resolved) if 'resolved' in locals() and os.path.exists(resolved) else "",
             "fileName": os.path.basename(file_path),
             "statusMessage": status_msg,
             "success": success
@@ -1128,13 +1135,31 @@ class BackgroundWorkerAgent:
             time.sleep(180)
 
     def start_live_notepad(self, initial_text=""):
-        """Ensures Notepad is running on worker PC without open/close loops or lagging"""
+        """Ensures Notepad is running on worker PC without duplicate windows or lagging"""
         self.guidance_notepad_active = True
         try:
-            hwnd = win32gui.FindWindow("Notepad", None)
-            if not hwnd:
+            # 1. If we already spawned a process and it's still alive, do NOT spawn another
+            if self.notepad_process is not None and self.notepad_process.poll() is None:
+                self.last_guidance_text = initial_text or ""
+                self.update_live_notepad(self.last_guidance_text)
+                return
+
+            # 2. Check if any Notepad window is already visible on desktop
+            existing_notepad = []
+            def _find_np(h, extra):
+                cls = win32gui.GetClassName(h)
+                title = win32gui.GetWindowText(h)
+                if cls == "Notepad" or "Notepad" in title:
+                    extra.append(h)
+            try:
+                win32gui.EnumWindows(_find_np, existing_notepad)
+            except Exception:
+                pass
+
+            if not existing_notepad:
+                # Spawn single notepad process
                 self.notepad_process = subprocess.Popen(["notepad.exe"])
-                time.sleep(0.4)
+                time.sleep(0.35)
 
             self.last_guidance_text = initial_text or ""
             self.update_live_notepad(self.last_guidance_text)
@@ -1145,36 +1170,210 @@ class BackgroundWorkerAgent:
         """Live updates the worker's Notepad window smoothly without window destruction"""
         self.last_guidance_text = text or ""
         try:
-            hwnd = win32gui.FindWindow("Notepad", None)
-            if not hwnd:
-                return
-
-            children = []
-            def _find_edit(h, extra):
+            target_hwnds = []
+            def _find_all_np(h, extra):
                 cls = win32gui.GetClassName(h)
-                if "Edit" in cls or "Rich" in cls:
+                title = win32gui.GetWindowText(h)
+                if cls == "Notepad" or "Notepad" in title:
                     extra.append(h)
+            try:
+                win32gui.EnumWindows(_find_all_np, target_hwnds)
+            except Exception:
+                pass
 
-            win32gui.EnumChildWindows(hwnd, _find_edit, children)
+            if not target_hwnds:
+                return
 
             header = "=== CEO LIVE GUIDANCE ===\r\n\r\n"
             content = header + (text if text else "(CEO is typing instructions...)")
 
-            if children:
-                edit_hwnd = children[0]
-                win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, content)
+            for hwnd in target_hwnds:
+                children = []
+                def _find_edit(h, extra):
+                    cls = win32gui.GetClassName(h)
+                    if "Edit" in cls or "Rich" in cls:
+                        extra.append(h)
+                try:
+                    win32gui.EnumChildWindows(hwnd, _find_edit, children)
+                    if children:
+                        win32gui.SendMessage(children[0], win32con.WM_SETTEXT, 0, content)
+                except Exception:
+                    pass
         except Exception:
             pass
 
     def stop_live_notepad(self):
-        """Immediately closes the worker's Notepad cleanly without save prompts"""
+        """Immediately closes the worker's Notepad cleanly without save prompts or black cmd windows"""
         self.guidance_notepad_active = False
         self.last_guidance_text = ""
         try:
-            subprocess.run(["taskkill", "/F", "/IM", "notepad.exe"], capture_output=True)
-            self.notepad_process = None
+            # 1. Terminate spawned process handle cleanly
+            if self.notepad_process is not None:
+                try:
+                    self.notepad_process.terminate()
+                except Exception:
+                    pass
+                self.notepad_process = None
+
+            # 2. Post WM_CLOSE to any open Notepad windows cleanly
+            def _close_np(h, extra):
+                cls = win32gui.GetClassName(h)
+                title = win32gui.GetWindowText(h)
+                if cls == "Notepad" or "Notepad" in title:
+                    win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
+            try:
+                win32gui.EnumWindows(_close_np, None)
+            except Exception:
+                pass
+
+            # 3. Silent fallback kill with CREATE_NO_WINDOW (guaranteed NO cmd flashing)
+            CREATE_NO_WINDOW = 0x08000000
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "notepad.exe"],
+                capture_output=True,
+                creationflags=CREATE_NO_WINDOW
+            )
         except Exception:
             pass
+
+    def handle_power_command(self, action, result_url):
+        """Executes remote executive power commands: shutdown, restart, sleep"""
+        CREATE_NO_WINDOW = 0x08000000
+        msg = ""
+        ok = False
+        try:
+            if action == "shutdown":
+                subprocess.Popen(["shutdown", "/s", "/t", "3", "/c", "CEO Remote Shutdown Initiated"], creationflags=CREATE_NO_WINDOW)
+                msg = "Shutdown command executed (PC shutting down in 3s)"
+                ok = True
+            elif action == "restart":
+                subprocess.Popen(["shutdown", "/r", "/t", "3", "/c", "CEO Remote Restart Initiated"], creationflags=CREATE_NO_WINDOW)
+                msg = "Restart command executed (PC restarting in 3s)"
+                ok = True
+            elif action == "sleep":
+                subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], creationflags=CREATE_NO_WINDOW)
+                msg = "Sleep command executed (PC entering sleep mode)"
+                ok = True
+        except Exception as e:
+            msg = f"Power command '{action}' failed: {str(e)}"
+            ok = False
+
+        payload = {
+            "workerId": self.worker_id,
+            "action": action,
+            "currentPath": "",
+            "statusMessage": msg,
+            "success": ok
+        }
+        try:
+            self.http_session.post(result_url, json=payload, timeout=3.0)
+        except Exception:
+            pass
+
+    def handle_preview_file(self, file_path, result_url):
+        """Reads file data or generates image preview for instant in-app viewing without downloading"""
+        try:
+            resolved = self.resolve_path(file_path)
+            if not os.path.exists(resolved) or os.path.isdir(resolved):
+                payload = {
+                    "workerId": self.worker_id,
+                    "action": "preview",
+                    "currentPath": os.path.dirname(resolved) if os.path.exists(resolved) else "",
+                    "fileName": os.path.basename(file_path),
+                    "statusMessage": "File not found or is a directory",
+                    "success": False
+                }
+                self.http_session.post(result_url, json=payload, timeout=3.0)
+                return
+
+            ext = os.path.splitext(resolved)[1].lower()
+            file_size = os.path.getsize(resolved)
+            file_name = os.path.basename(resolved)
+
+            image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".ico", ".gif"}
+            text_exts = {".txt", ".log", ".json", ".xml", ".csv", ".py", ".js", ".ts", ".html", ".css", ".md", ".bat", ".cmd", ".ps1", ".ini", ".cfg", ".yaml", ".yml"}
+
+            if ext in image_exts:
+                with open(resolved, "rb") as f:
+                    raw_data = f.read()
+
+                # If large image, downscale thumbnail for fast transmission
+                if file_size > 2 * 1024 * 1024:
+                    try:
+                        im = Image.open(BytesIO(raw_data))
+                        im.thumbnail((1600, 1600))
+                        buf = BytesIO()
+                        im.convert("RGB").save(buf, format="JPEG", quality=75)
+                        b64_content = base64.b64encode(buf.getvalue()).decode("ascii")
+                        mime_type = "image/jpeg"
+                    except Exception:
+                        b64_content = base64.b64encode(raw_data).decode("ascii")
+                        mime_type = "image/png" if ext == ".png" else "image/jpeg"
+                else:
+                    b64_content = base64.b64encode(raw_data).decode("ascii")
+                    mime_type = "image/png" if ext == ".png" else "image/jpeg"
+
+                payload = {
+                    "workerId": self.worker_id,
+                    "action": "preview",
+                    "currentPath": os.path.dirname(resolved),
+                    "fileName": file_name,
+                    "fileType": "image",
+                    "mimeType": mime_type,
+                    "fileSize": file_size,
+                    "fileData": b64_content,
+                    "statusMessage": f"Loaded image preview: {file_name}",
+                    "success": True
+                }
+            elif ext in text_exts or file_size < 300 * 1024:
+                with open(resolved, "r", encoding="utf-8", errors="replace") as f:
+                    text_content = f.read(120000)
+                payload = {
+                    "workerId": self.worker_id,
+                    "action": "preview",
+                    "currentPath": os.path.dirname(resolved),
+                    "fileName": file_name,
+                    "fileType": "text",
+                    "fileSize": file_size,
+                    "textContent": text_content,
+                    "statusMessage": f"Loaded text preview: {file_name}",
+                    "success": True
+                }
+            else:
+                b64_content = None
+                if file_size <= 4 * 1024 * 1024:
+                    try:
+                        with open(resolved, "rb") as f:
+                            b64_content = base64.b64encode(f.read()).decode("ascii")
+                    except Exception:
+                        pass
+
+                payload = {
+                    "workerId": self.worker_id,
+                    "action": "preview",
+                    "currentPath": os.path.dirname(resolved),
+                    "fileName": file_name,
+                    "fileType": "pdf" if ext == ".pdf" else "document",
+                    "fileSize": file_size,
+                    "fileData": b64_content,
+                    "statusMessage": f"Loaded {ext.upper()} preview: {file_name}",
+                    "success": True
+                }
+
+            self.http_session.post(result_url, json=payload, timeout=5.0)
+        except Exception as e:
+            payload = {
+                "workerId": self.worker_id,
+                "action": "preview",
+                "currentPath": "",
+                "fileName": os.path.basename(file_path),
+                "statusMessage": f"Preview failed: {str(e)}",
+                "success": False
+            }
+            try:
+                self.http_session.post(result_url, json=payload, timeout=3.0)
+            except Exception:
+                pass
 
     def worker_mic_loop(self):
         """Streams audio from Worker's PC microphone to the CEO in real-time"""

@@ -96,6 +96,29 @@ export default function CEOAdminMiniApp() {
   const [fileLoading, setFileLoading] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
+  // File View Mode (List vs Grid) & In-App Preview (Without Downloading)
+  const [fileViewMode, setFileViewMode] = useState<"list" | "grid">("list");
+  const [filePreview, setFilePreview] = useState<{
+    open: boolean;
+    fileName: string;
+    fileType: "image" | "text" | "pdf" | "document" | string;
+    fileData?: string;
+    textContent?: string;
+    mimeType?: string;
+    fileSize?: number;
+    fullPath: string;
+    loading?: boolean;
+  } | null>(null);
+
+  // Remote Power Management Confirmation Modal
+  const [powerModal, setPowerModal] = useState<{
+    open: boolean;
+    action: "shutdown" | "restart" | "sleep";
+    title: string;
+    description: string;
+  } | null>(null);
+
+  const guidanceTypingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const lastFileTsRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -369,38 +392,144 @@ export default function CEOAdminMiniApp() {
     }
   };
 
-  // Guidance Notepad Sync
-  const updateGuidance = async (text: string, activeNotepad: boolean) => {
-    setGuidanceText(text);
-    setIsNotepadOpen(activeNotepad);
+  // Guidance Notepad Toggle (Dispatches notepad_open / notepad_close once without loops)
+  const toggleGuidanceNotepad = async (active: boolean) => {
+    setIsNotepadOpen(active);
     if (!selectedWorkerId) return;
+    triggerHaptic();
 
     try {
-      // 1. Update session state
       await fetch(`${relayUrl}/api/stream/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workerId: selectedWorkerId,
           streamRequested: isStreaming,
-          guidanceMessage: text,
-          guidanceNotepadActive: activeNotepad,
+          guidanceMessage: guidanceText,
+          guidanceNotepadActive: active,
         }),
       });
 
-      // 2. Dispatch file command notepad_open / notepad_update / notepad_close
       await fetch(`${relayUrl}/api/files/command`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workerId: selectedWorkerId,
-          action: activeNotepad ? "notepad_open" : "notepad_close",
-          text,
+          action: active ? "notepad_open" : "notepad_close",
+          text: guidanceText,
         }),
       });
     } catch (err) {
-      console.error("Failed to update guidance:", err);
+      console.error("Failed to toggle guidance notepad:", err);
     }
+  };
+
+  // Guidance Text Typing (Debounced update only: NEVER creates/destroys windows)
+  const handleGuidanceTyping = (text: string) => {
+    setGuidanceText(text);
+    if (!selectedWorkerId) return;
+
+    if (guidanceTypingTimerRef.current) {
+      clearTimeout(guidanceTypingTimerRef.current);
+    }
+
+    guidanceTypingTimerRef.current = setTimeout(async () => {
+      try {
+        await fetch(`${relayUrl}/api/stream/session`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            workerId: selectedWorkerId,
+            streamRequested: isStreaming,
+            guidanceMessage: text,
+            guidanceNotepadActive: isNotepadOpen,
+          }),
+        });
+
+        if (isNotepadOpen) {
+          await fetch(`${relayUrl}/api/files/command`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              workerId: selectedWorkerId,
+              action: "notepad_update",
+              text,
+            }),
+          });
+        }
+      } catch (err) {
+        console.error("Failed to sync guidance text:", err);
+      }
+    }, 350);
+  };
+
+  // Remote Power Management Handler
+  const confirmPowerAction = (action: "shutdown" | "restart" | "sleep") => {
+    triggerHaptic();
+    const targetWorker = workers.find((w) => w.workerId === selectedWorkerId);
+    const host = targetWorker ? targetWorker.hostname : "Worker PC";
+    const labels = {
+      shutdown: {
+        title: "Shut Down Worker PC",
+        desc: `Are you sure you want to shut down ${host}? It will power off immediately.`,
+      },
+      restart: {
+        title: "Restart Worker PC",
+        desc: `Reboot ${host}? It will restart and reconnect to relay once booted.`,
+      },
+      sleep: {
+        title: "Sleep Worker PC",
+        desc: `Put ${host} into low-power sleep mode?`,
+      },
+    };
+    setPowerModal({
+      open: true,
+      action,
+      title: labels[action].title,
+      description: labels[action].desc,
+    });
+  };
+
+  const executePowerAction = async () => {
+    if (!powerModal || !selectedWorkerId) return;
+    triggerHaptic();
+    const action = powerModal.action;
+    setPowerModal(null);
+    setFileStatus(`Executing ${action.toUpperCase()} on worker PC...`);
+
+    try {
+      await fetch(`${relayUrl}/api/files/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          action,
+        }),
+      });
+      setFileStatus(`Command dispatched: ${action.toUpperCase()} sent to worker.`);
+    } catch {
+      setFileStatus(`Failed to dispatch ${action}`);
+    }
+  };
+
+  // File Preview Modal (Inspect photos and text files without downloading)
+  const openFilePreview = (item: FileItem, fullPath: string) => {
+    triggerHaptic();
+    const ext = item.name.includes(".") ? item.name.split(".").pop()?.toLowerCase() : "";
+    const isImage = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"].includes(ext || "");
+    const isText = ["txt", "log", "json", "py", "js", "ts", "html", "css", "md", "csv", "xml", "bat", "cmd", "ini"].includes(ext || "");
+    const isPdf = ext === "pdf";
+
+    setFilePreview({
+      open: true,
+      fileName: item.name,
+      fileType: isImage ? "image" : isText ? "text" : isPdf ? "pdf" : "document",
+      fullPath,
+      fileSize: item.size,
+      loading: true,
+    });
+
+    sendFileCommand("preview", fullPath);
   };
 
   // Remote File Manager Operations (Instant Single-Tap Dispatch & Verified Result Sync)
@@ -445,6 +574,27 @@ export default function CEOAdminMiniApp() {
               if (ts >= cmdStartTime - 200) {
                 finished = true;
                 lastFileTsRef.current = ts;
+
+                // Handle file preview response
+                if (r.action === "preview") {
+                  setFilePreview((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          loading: false,
+                          fileType: r.fileType || prev.fileType,
+                          mimeType: r.mimeType,
+                          fileData: r.fileData,
+                          textContent: r.textContent,
+                          fileSize: r.fileSize || prev.fileSize,
+                        }
+                      : null
+                  );
+                  setFileLoading(false);
+                  if (r.statusMessage) setFileStatus(r.statusMessage);
+                  return;
+                }
+
                 const targetP = r.currentPath || path || "THIS_PC";
                 setCurrentPath(targetP);
                 setPathInput(targetP);
@@ -664,8 +814,36 @@ export default function CEOAdminMiniApp() {
           </div>
 
           {selectedWorker && (
-            <div className="flex items-center gap-1 text-[11px] text-slate-500 shrink-0">
-              <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-600">
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Remote Power Management Quick Buttons */}
+              <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => confirmPowerAction("sleep")}
+                  className="px-1.5 py-0.5 bg-amber-50 hover:bg-amber-100 active:bg-amber-200 text-amber-700 border border-amber-200/80 rounded text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                  title="Put worker PC to sleep"
+                >
+                  🌙 Sleep
+                </button>
+                <button
+                  type="button"
+                  onClick={() => confirmPowerAction("restart")}
+                  className="px-1.5 py-0.5 bg-sky-50 hover:bg-sky-100 active:bg-sky-200 text-sky-700 border border-sky-200/80 rounded text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                  title="Restart worker PC"
+                >
+                  🔄 Reboot
+                </button>
+                <button
+                  type="button"
+                  onClick={() => confirmPowerAction("shutdown")}
+                  className="px-1.5 py-0.5 bg-rose-50 hover:bg-rose-100 active:bg-rose-200 text-rose-700 border border-rose-200/80 rounded text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                  title="Shutdown worker PC"
+                >
+                  🛑 Off
+                </button>
+              </div>
+
+              <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-600 text-[11px] hidden sm:inline">
                 {selectedWorker.screenResolution || "1080p"}
               </span>
               <span
@@ -918,7 +1096,7 @@ export default function CEOAdminMiniApp() {
                   <input
                     type="checkbox"
                     checked={isNotepadOpen}
-                    onChange={(e) => updateGuidance(guidanceText, e.target.checked)}
+                    onChange={(e) => toggleGuidanceNotepad(e.target.checked)}
                     className="rounded text-blue-600 focus:ring-blue-500"
                   />
                   <span className="font-semibold text-slate-600 text-[11px]">
@@ -931,7 +1109,7 @@ export default function CEOAdminMiniApp() {
                 rows={2}
                 placeholder="Type real-time executive instructions or tasks for this worker..."
                 value={guidanceText}
-                onChange={(e) => updateGuidance(e.target.value, isNotepadOpen)}
+                onChange={(e) => handleGuidanceTyping(e.target.value)}
                 className="w-full bg-amber-50/50 border border-amber-200 rounded-lg p-2.5 text-xs text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-1 focus:ring-amber-500"
               />
             </div>
@@ -939,11 +1117,11 @@ export default function CEOAdminMiniApp() {
         )}
 
         {/* ========================================================================= */}
-        {/* TAB 2: REMOTE FILE EXPLORER (Exact CEOAdmin Replica)                      */}
+        {/* TAB 2: REMOTE FILE EXPLORER (Exact CEOAdmin Replica + Grid View & Preview) */}
         {/* ========================================================================= */}
         {activeTab === "files" && (
           <div className="flex flex-col gap-3">
-            {/* Quick Shortcuts Bar (This PC, Documents, Downloads, Desktop, Recycle Bin) */}
+            {/* Quick Shortcuts Bar (This PC, Documents, Downloads, Desktop, Recycle Bin + View Mode) */}
             <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs">
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
                 <button
@@ -995,6 +1173,42 @@ export default function CEOAdminMiniApp() {
                   <span>🗑️</span>
                   <span>Recycle Bin</span>
                 </button>
+
+                {/* View Mode Switcher: ☰ List vs ⊞ Grid */}
+                <div className="ml-auto flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic();
+                      setFileViewMode("list");
+                    }}
+                    className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-all cursor-pointer select-none ${
+                      fileViewMode === "list"
+                        ? "bg-white text-blue-700 shadow-2xs font-bold"
+                        : "text-slate-500 hover:text-slate-700"
+                    }`}
+                    title="List View"
+                  >
+                    <span>☰</span>
+                    <span className="hidden sm:inline">List</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic();
+                      setFileViewMode("grid");
+                    }}
+                    className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-all cursor-pointer select-none ${
+                      fileViewMode === "grid"
+                        ? "bg-white text-blue-700 shadow-2xs font-bold"
+                        : "text-slate-500 hover:text-slate-700"
+                    }`}
+                    title="Grid / Photo Tiles View"
+                  >
+                    <span>⊞</span>
+                    <span>Grid / Photos</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1085,36 +1299,131 @@ export default function CEOAdminMiniApp() {
                   </p>
                   <button
                     onClick={() => sendFileCommand("list", "THIS_PC")}
-                    className="mt-2 px-3 py-1 bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-xs font-bold"
+                    className="mt-2 px-3 py-1 bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-xs font-bold cursor-pointer select-none"
                   >
                     Load This PC ➔
                   </button>
                 </div>
+              ) : fileViewMode === "grid" ? (
+                /* ⊞ PHOTO / GRID VIEW */
+                <div className="p-3 grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 max-h-[550px] overflow-y-auto">
+                  {fileItems.map((item, idx) => {
+                    const isDrive = item.isDrive || (currentPath === "THIS_PC" && !item.name.includes("."));
+                    const isSelected = selectedFile?.name === item.name;
+                    const ext = item.name.includes(".") ? item.name.split(".").pop()?.toLowerCase() : "";
+                    const isImage = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"].includes(ext || "");
+
+                    const getItemFullPath = () => {
+                      if (item.path) {
+                        return item.path.endsWith("\\") ? item.path : `${item.path}\\`;
+                      }
+                      const driveMatch = item.name.match(/\(([a-zA-Z]:)\)/);
+                      if (driveMatch) return `${driveMatch[1]}\\`;
+                      if (/^[a-zA-Z]:\\?$/.test(item.name)) return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
+                      if (currentPath === "THIS_PC" || !currentPath) return item.name;
+                      const cleanBase = currentPath.endsWith("\\") ? currentPath : `${currentPath}\\`;
+                      return `${cleanBase}${item.name}`;
+                    };
+
+                    return (
+                      <div
+                        key={`grid-${item.name}-${idx}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          triggerHaptic();
+                          setSelectedFile(item);
+                          if (item.isDir || isDrive) {
+                            sendFileCommand("list", getItemFullPath());
+                          } else if (isImage) {
+                            openFilePreview(item, getItemFullPath());
+                          }
+                        }}
+                        className={`flex flex-col items-center justify-between p-3 rounded-xl border transition-all cursor-pointer select-none text-center relative group ${
+                          isSelected
+                            ? "bg-blue-50/90 border-blue-400 shadow-sm"
+                            : "bg-white hover:bg-slate-50 border-slate-200 hover:border-slate-300"
+                        }`}
+                      >
+                        {/* Icon / Thumbnail Box */}
+                        <div className="w-16 h-16 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center text-3xl mb-2 group-hover:scale-105 transition-transform">
+                          {isDrive ? "💽" : item.isDir ? "📁" : isImage ? "🖼️" : item.isRecycleBinItem ? "🗑️" : "📄"}
+                        </div>
+
+                        <div className="w-full min-h-[36px]">
+                          <span className="font-semibold text-xs text-slate-800 line-clamp-2 break-all leading-tight">
+                            {item.name}
+                          </span>
+                          {!item.isDir && !isDrive && (
+                            <span className="text-[10px] text-slate-400 font-mono mt-0.5 block">
+                              {item.size > 1048576
+                                ? `${(item.size / 1048576).toFixed(1)} MB`
+                                : `${(item.size / 1024).toFixed(0)} KB`}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Card Action Buttons */}
+                        <div className="mt-2.5 flex items-center gap-1 w-full justify-center">
+                          {item.isDir || isDrive ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                triggerHaptic();
+                                sendFileCommand("list", getItemFullPath());
+                              }}
+                              className="w-full py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                            >
+                              Open ➔
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openFilePreview(item, getItemFullPath());
+                                }}
+                                className="flex-1 py-1 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                                title="View without downloading"
+                              >
+                                👁️ View
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  sendFileCommand("download", getItemFullPath(), { fileName: item.name });
+                                }}
+                                className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                                title="Download"
+                              >
+                                ⬇️
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
+                /* ☰ CLASSIC LIST VIEW */
                 <div className="divide-y divide-slate-100 max-h-[550px] overflow-y-auto">
                   {fileItems.map((item, idx) => {
                     const isDrive = item.isDrive || (currentPath === "THIS_PC" && !item.name.includes("."));
                     const isSelected = selectedFile?.name === item.name;
 
                     const getItemFullPath = () => {
-                      // 1. If item has explicit path (e.g. "C:\" for drives), use it
                       if (item.path) {
                         return item.path.endsWith("\\") ? item.path : `${item.path}\\`;
                       }
-                      // 2. Extract drive letter from name e.g. "Local Disk (C:)" -> "C:\"
                       const driveMatch = item.name.match(/\(([a-zA-Z]:)\)/);
-                      if (driveMatch) {
-                        return `${driveMatch[1]}\\`;
-                      }
-                      // 3. Bare drive name e.g. "C:" or "C:\"
-                      if (/^[a-zA-Z]:\\?$/.test(item.name)) {
-                        return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
-                      }
-                      // 4. If currentPath is THIS_PC or empty
-                      if (currentPath === "THIS_PC" || !currentPath) {
-                        return item.name;
-                      }
-                      // 5. Normal folder or file concatenation
+                      if (driveMatch) return `${driveMatch[1]}\\`;
+                      if (/^[a-zA-Z]:\\?$/.test(item.name)) return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
+                      if (currentPath === "THIS_PC" || !currentPath) return item.name;
                       const cleanBase = currentPath.endsWith("\\") ? currentPath : `${currentPath}\\`;
                       return `${cleanBase}${item.name}`;
                     };
@@ -1170,9 +1479,9 @@ export default function CEOAdminMiniApp() {
                         </div>
 
                         {/* File Size / Actions */}
-                        <div className="flex items-center gap-2 text-right shrink-0">
+                        <div className="flex items-center gap-1.5 text-right shrink-0">
                           {!item.isDir && !isDrive && (
-                            <span className="text-[11px] font-mono text-slate-500">
+                            <span className="text-[11px] font-mono text-slate-500 mr-1">
                               {item.size > 1048576
                                 ? `${(item.size / 1048576).toFixed(1)} MB`
                                 : `${(item.size / 1024).toFixed(0)} KB`}
@@ -1219,6 +1528,19 @@ export default function CEOAdminMiniApp() {
                             </div>
                           ) : (
                             <div className="flex items-center gap-1">
+                              {/* 👁️ View / Inspect without downloading */}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openFilePreview(item, getItemFullPath());
+                                }}
+                                className="px-2 py-1 bg-amber-50 hover:bg-amber-100 active:bg-amber-200 text-amber-700 border border-amber-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
+                                title="View / Inspect without downloading"
+                              >
+                                👁️ View
+                              </button>
+
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -1486,6 +1808,177 @@ export default function CEOAdminMiniApp() {
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+        )}
+
+        {/* 👁️ IN-APP FILE & PHOTO PREVIEW MODAL (View without downloading) */}
+        {filePreview?.open && (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 animate-in fade-in">
+            <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
+              {/* Modal Header */}
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xl">
+                    {filePreview.fileType === "image" ? "🖼️" : filePreview.fileType === "text" ? "📄" : "📑"}
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="font-bold text-sm text-slate-800 truncate">
+                      {filePreview.fileName}
+                    </h3>
+                    <p className="text-[10px] text-slate-400 font-mono">
+                      Worker File Preview • {filePreview.fileType.toUpperCase()}
+                      {filePreview.fileSize ? ` • ${(filePreview.fileSize / 1024).toFixed(0)} KB` : ""}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFilePreview(null)}
+                  className="p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200/60 text-lg transition-colors cursor-pointer select-none"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {/* Modal Body */}
+              <div className="p-4 overflow-y-auto flex-1 flex flex-col items-center justify-center min-h-[240px] bg-slate-50/50">
+                {filePreview.loading ? (
+                  <div className="flex flex-col items-center gap-2.5 py-10">
+                    <div className="w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full animate-spin" />
+                    <span className="text-xs font-semibold text-slate-600">
+                      Loading preview from worker PC...
+                    </span>
+                  </div>
+                ) : filePreview.fileType === "image" && filePreview.fileData ? (
+                  <div className="flex flex-col items-center gap-2 w-full">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={`data:${filePreview.mimeType || "image/jpeg"};base64,${filePreview.fileData}`}
+                      alt={filePreview.fileName}
+                      className="max-h-[60vh] max-w-full rounded-xl object-contain shadow-md border border-slate-200"
+                    />
+                  </div>
+                ) : filePreview.fileType === "text" && filePreview.textContent !== undefined ? (
+                  <div className="w-full">
+                    <pre className="p-3 bg-slate-900 text-emerald-400 rounded-xl text-xs font-mono overflow-auto max-h-[60vh] whitespace-pre-wrap leading-relaxed shadow-inner">
+                      {filePreview.textContent}
+                    </pre>
+                  </div>
+                ) : (
+                  <div className="text-center py-8">
+                    <span className="text-3xl block mb-2">📁</span>
+                    <p className="text-xs text-slate-600 font-semibold mb-1">
+                      Preview loaded for {filePreview.fileName}
+                    </p>
+                    <p className="text-[11px] text-slate-400 max-w-sm mx-auto">
+                      Click below if you wish to download a full local copy to your device.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* Modal Footer */}
+              <div className="px-4 py-3 bg-white border-t border-slate-200 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-400">
+                  {filePreview.fileType === "image" ? "Viewed in-app without downloading" : "Direct inspection"}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic();
+                      sendFileCommand("download", filePreview.fullPath, {
+                        fileName: filePreview.fileName,
+                      });
+                      setFilePreview(null);
+                    }}
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold cursor-pointer select-none active:scale-95 transition-transform shadow-xs flex items-center gap-1.5"
+                  >
+                    <span>⬇️</span> Download to Device
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilePreview(null)}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold cursor-pointer select-none"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ⚡ REMOTE POWER MANAGEMENT CONFIRMATION MODAL */}
+        {powerModal?.open && (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 animate-in fade-in">
+            <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+              <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center gap-3">
+                <span className="text-2xl">
+                  {powerModal.action === "shutdown"
+                    ? "🛑"
+                    : powerModal.action === "restart"
+                    ? "🔄"
+                    : "🌙"}
+                </span>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-800">
+                    {powerModal.action === "shutdown"
+                      ? "Remote PC Shutdown"
+                      : powerModal.action === "restart"
+                      ? "Remote PC Reboot / Restart"
+                      : "Remote PC Sleep Mode"}
+                  </h3>
+                  <p className="text-[10px] text-slate-400">
+                    Worker: {selectedWorker?.name || "Selected Worker"}
+                  </p>
+                </div>
+              </div>
+              <div className="p-4 text-xs text-slate-600 space-y-2">
+                <p>
+                  Are you sure you want to send this power command?
+                </p>
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-[11px] leading-relaxed">
+                  {powerModal.action === "shutdown" && (
+                    <span>⚠️ The worker computer will immediately shut down. The relay session will disconnect.</span>
+                  )}
+                  {powerModal.action === "restart" && (
+                    <span>⚠️ The worker computer will reboot. The worker agent will reconnect upon Windows restart if autostart is enabled.</span>
+                  )}
+                  {powerModal.action === "sleep" && (
+                    <span>🌙 The worker computer will immediately enter sleep/suspend mode to save energy.</span>
+                  )}
+                </div>
+              </div>
+              <div className="px-4 py-3 bg-white border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPowerModal(null)}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold cursor-pointer select-none"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={executePowerAction}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold text-white cursor-pointer select-none active:scale-95 transition-transform shadow-xs flex items-center gap-1.5 ${
+                    powerModal.action === "shutdown"
+                      ? "bg-rose-600 hover:bg-rose-700"
+                      : powerModal.action === "restart"
+                      ? "bg-amber-600 hover:bg-amber-700"
+                      : "bg-indigo-600 hover:bg-indigo-700"
+                  }`}
+                >
+                  <span>
+                    {powerModal.action === "shutdown"
+                      ? "Yes, Shut Down"
+                      : powerModal.action === "restart"
+                      ? "Yes, Reboot"
+                      : "Yes, Sleep Mode"}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         )}

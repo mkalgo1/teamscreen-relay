@@ -7,7 +7,7 @@ const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { workerId, eventType, xRatio, yRatio, text, key } = body;
+    const { workerId, eventType, xRatio, yRatio, dx, dy, speed, button, amount, text, key } = body;
 
     if (!workerId || !eventType) {
       return NextResponse.json({ error: "workerId and eventType required" }, { status: 400 });
@@ -18,6 +18,11 @@ export async function POST(req: NextRequest) {
       eventType,
       xRatio: typeof xRatio === "number" ? xRatio : undefined,
       yRatio: typeof yRatio === "number" ? yRatio : undefined,
+      dx: typeof dx === "number" ? dx : undefined,
+      dy: typeof dy === "number" ? dy : undefined,
+      speed: typeof speed === "number" ? speed : undefined,
+      button: typeof button === "string" ? button : undefined,
+      amount: typeof amount === "number" ? amount : undefined,
       text: typeof text === "string" ? text : undefined,
       key: typeof key === "string" ? key : undefined,
     });

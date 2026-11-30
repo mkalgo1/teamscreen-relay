@@ -450,6 +450,7 @@ class WorkerCleanerApp(ctk.CTk):
         found = []
         target_names = [
             "workerrelay.exe", "workerrelay",
+            "workersapp.exe", "workersapp",
             "workersetup.exe", "workersetup",
             "teamscreenworker.exe", "teamscreenworker",
             "teamscreen.exe", "teamscreen"
@@ -467,6 +468,7 @@ class WorkerCleanerApp(ctk.CTk):
         killed = 0
         target_names = [
             "workerrelay.exe", "workerrelay",
+            "workersapp.exe", "workersapp",
             "workersetup.exe", "workersetup",
             "teamscreenworker.exe", "teamscreenworker",
             "teamscreen.exe", "teamscreen"
@@ -481,10 +483,11 @@ class WorkerCleanerApp(ctk.CTk):
             except Exception:
                 pass
 
-        # Step 2: Forceful taskkill from Task Manager for all variants
-        for exe_name in ["WorkerRelay.exe", "WorkerSetup.exe", "TeamScreenWorker.exe", "TeamScreen.exe"]:
+        # Step 2: Forceful taskkill from Task Manager for all variants with CREATE_NO_WINDOW
+        CREATE_NO_WINDOW = 0x08000000
+        for exe_name in ["WorkerRelay.exe", "workersapp.exe", "WorkerSetup.exe", "TeamScreenWorker.exe", "TeamScreen.exe"]:
             try:
-                subprocess.run(["taskkill", "/F", "/IM", exe_name, "/T"], capture_output=True)
+                subprocess.run(["taskkill", "/F", "/IM", exe_name, "/T"], capture_output=True, creationflags=CREATE_NO_WINDOW)
             except Exception:
                 pass
 

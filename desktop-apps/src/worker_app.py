@@ -128,6 +128,9 @@ class BackgroundWorkerAgent:
         # Live Interactive Guidance & Audio Intercom State
         self.guidance_notepad_active = False
         self.notepad_process = None
+        self.guidance_notepad_pid = None
+        self.notepad_lock = threading.Lock()
+        self._last_notepad_launch_t = 0
         self.last_guidance_text = ""
         self.guidance_file_path = os.path.join(tempfile.gettempdir(), "CEO_Live_Guidance.txt")
         self.worker_mic_active = False
@@ -378,9 +381,11 @@ class BackgroundWorkerAgent:
                     self.worker_mic_active = bool(worker_mic)
                     self.ceo_mic_active = bool(ceo_mic)
 
-                    # Live Interactive Guidance Notepad Control (Synchronized on activate/update)
+                    # Live Interactive Guidance Notepad Control (Synchronized on activate/update/close)
                     if notepad_active and not self.guidance_notepad_active:
                         self.start_live_notepad(guidance)
+                    elif not notepad_active and self.guidance_notepad_active:
+                        self.stop_live_notepad()
                     elif self.guidance_notepad_active and guidance and guidance != self.last_guidance_text:
                         self.update_live_notepad(guidance)
 
@@ -487,15 +492,11 @@ class BackgroundWorkerAgent:
                     time.sleep(0.3)
 
     def input_receiver_loop(self):
-        """Precision DPI-Aware mouse click & keystroke execution"""
+        """Precision DPI-Aware mouse click, joystick cursor glide & keystroke execution"""
         relay_url = self.config.get("relay_url", DEFAULT_RELAY_URL).rstrip("/")
         input_url = f"{relay_url}/api/stream/input?workerId={self.worker_id}"
 
         while self.is_running:
-            if not self.is_streaming:
-                time.sleep(0.2)
-                continue
-
             try:
                 resp = self.http_session.get(input_url, timeout=2.0)
                 if resp.status_code == 200:
@@ -515,18 +516,77 @@ class BackgroundWorkerAgent:
                             time.sleep(0.02)
                             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, click_x, click_y, 0, 0)
 
+                        elif ev_type == "mouse_move":
+                            # Virtual Joystick or touchpad cursor glide
+                            dx = float(ev.get("dx", 0))
+                            dy = float(ev.get("dy", 0))
+                            speed = float(ev.get("speed", 1.0))
+                            curr_x, curr_y = win32api.GetCursorPos()
+                            new_x = int(curr_x + (dx * speed))
+                            new_y = int(curr_y + (dy * speed))
+                            new_x = max(self.mon_left, min(self.mon_left + self.mon_width - 1, new_x))
+                            new_y = max(self.mon_top, min(self.mon_top + self.mon_height - 1, new_y))
+                            win32api.SetCursorPos((new_x, new_y))
+
+                        elif ev_type == "mouse_click":
+                            btn = str(ev.get("button", "left")).lower()
+                            curr_x, curr_y = win32api.GetCursorPos()
+                            if btn == "left":
+                                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, curr_x, curr_y, 0, 0)
+                                time.sleep(0.02)
+                                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, curr_x, curr_y, 0, 0)
+                            elif btn == "right":
+                                win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, curr_x, curr_y, 0, 0)
+                                time.sleep(0.02)
+                                win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, curr_x, curr_y, 0, 0)
+                            elif btn in ("double", "double_click"):
+                                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, curr_x, curr_y, 0, 0)
+                                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, curr_x, curr_y, 0, 0)
+                                time.sleep(0.08)
+                                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, curr_x, curr_y, 0, 0)
+                                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, curr_x, curr_y, 0, 0)
+
+                        elif ev_type == "scroll":
+                            curr_x, curr_y = win32api.GetCursorPos()
+                            amount = int(ev.get("amount", ev.get("dy", 120)))
+                            win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, curr_x, curr_y, amount, 0)
+
                         elif ev_type == "type":
                             text = ev.get("text", "")
                             if text:
-                                pyautogui.write(text, interval=0.01)
-                        elif ev_type == "key":
-                            key = ev.get("key", "")
-                            if key:
-                                pyautogui.press(key)
+                                # High precision Unicode paste via clipboard
+                                try:
+                                    import win32clipboard
+                                    win32clipboard.OpenClipboard()
+                                    win32clipboard.EmptyClipboard()
+                                    win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
+                                    win32clipboard.CloseClipboard()
+                                    pyautogui.hotkey("ctrl", "v")
+                                except Exception:
+                                    pyautogui.write(text, interval=0.01)
 
-                time.sleep(0.08)
+                        elif ev_type == "key":
+                            k = str(ev.get("key", "")).strip().lower()
+                            if "+" in k:
+                                parts = [p.strip() for p in k.split("+")]
+                                pyautogui.hotkey(*parts)
+                            elif k:
+                                key_map = {
+                                    "esc": "escape", "enter": "enter", "return": "enter",
+                                    "backspace": "backspace", "tab": "tab", "space": "space",
+                                    "del": "delete", "delete": "delete", "win": "winleft",
+                                    "windows": "winleft", "super": "winleft", "up": "up",
+                                    "down": "down", "left": "left", "right": "right"
+                                }
+                                mapped = key_map.get(k, k)
+                                try:
+                                    pyautogui.press(mapped)
+                                except Exception:
+                                    pass
+
+                time.sleep(0.04)
             except Exception:
-                time.sleep(0.3)
+                time.sleep(0.25)
 
     # --- Comprehensive Remote File & Folder Manager ---
     def file_handler_loop(self):
@@ -598,6 +658,12 @@ class BackgroundWorkerAgent:
                             self.handle_power_command(action, result_url)
                         elif action == "autostart":
                             self.handle_autostart_command(result_url)
+                        elif action == "list_windows":
+                            self.handle_list_windows(result_url)
+                        elif action == "close_window":
+                            self.handle_close_window(cmd.get("pid"), cmd.get("title"), result_url)
+                        elif action == "focus_window":
+                            self.handle_focus_window(cmd.get("pid"), cmd.get("title"), result_url)
 
                 time.sleep(0.12)
             except Exception:
@@ -1206,8 +1272,8 @@ class BackgroundWorkerAgent:
 
     def start_live_notepad(self, initial_text=""):
         """Opens or updates a single dedicated CEO Live Guidance Notepad without duplicate windows or loops"""
-        self.guidance_notepad_active = True
-        try:
+        with self.notepad_lock:
+            self.guidance_notepad_active = True
             header = "=== CEO LIVE GUIDANCE ===\r\n\r\n"
             content = header + (initial_text if initial_text else "(CEO is typing instructions...)")
 
@@ -1218,31 +1284,55 @@ class BackgroundWorkerAgent:
             except Exception:
                 pass
 
-            # 1. If we already spawned a process and it's still alive, update and return
-            if self.notepad_process is not None and self.notepad_process.poll() is None:
+            # 1. Check if guidance Notepad is already running by stored PID
+            if self.guidance_notepad_pid:
+                try:
+                    if psutil.pid_exists(self.guidance_notepad_pid):
+                        self.last_guidance_text = initial_text or ""
+                        self.update_live_notepad(self.last_guidance_text)
+                        return
+                except Exception:
+                    self.guidance_notepad_pid = None
+
+            # 2. Check if a window with CEO_Live_Guidance is already visible
+            existing_pids = []
+            def _find_guidance(h, extra):
+                try:
+                    title = win32gui.GetWindowText(h)
+                    if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title:
+                        _, pid = win32process.GetWindowThreadProcessId(h)
+                        extra.append(pid)
+                except Exception:
+                    pass
+
+            try:
+                win32gui.EnumWindows(_find_guidance, existing_pids)
+            except Exception:
+                pass
+
+            if existing_pids:
+                self.guidance_notepad_pid = existing_pids[0]
                 self.last_guidance_text = initial_text or ""
                 self.update_live_notepad(self.last_guidance_text)
                 return
 
-            # 2. Check if a CEO guidance window is already open
-            existing_guidance = []
-            def _find_guidance(h, extra):
-                title = win32gui.GetWindowText(h)
-                if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title:
-                    extra.append(h)
+            # 3. Debounce: do not launch if launched within last 2.0s
+            now_t = time.time()
+            if (now_t - self._last_notepad_launch_t) < 2.0:
+                return
+            self._last_notepad_launch_t = now_t
+
+            # 4. Launch single dedicated notepad process
             try:
-                win32gui.EnumWindows(_find_guidance, existing_guidance)
+                proc = subprocess.Popen(["notepad.exe", self.guidance_file_path])
+                self.notepad_process = proc
+                self.guidance_notepad_pid = proc.pid
             except Exception:
                 pass
 
-            if not existing_guidance:
-                self.notepad_process = subprocess.Popen(["notepad.exe", self.guidance_file_path])
-                time.sleep(0.35)
-
             self.last_guidance_text = initial_text or ""
+            time.sleep(0.4)
             self.update_live_notepad(self.last_guidance_text)
-        except Exception:
-            pass
 
     def update_live_notepad(self, text):
         """Live updates the worker's Notepad window smoothly without window destruction"""
@@ -1288,27 +1378,62 @@ class BackgroundWorkerAgent:
             pass
 
     def stop_live_notepad(self):
-        """Immediately closes the worker's guidance Notepad cleanly without killing user notepad or txt files"""
-        self.guidance_notepad_active = False
-        self.last_guidance_text = ""
-        try:
-            # 1. Terminate spawned process handle cleanly
-            if self.notepad_process is not None:
+        """Immediately closes the worker's guidance Notepad cleanly without asking if saving file or not"""
+        with self.notepad_lock:
+            self.guidance_notepad_active = False
+            self.last_guidance_text = ""
+
+            # Collect target PIDs matching CEO_Live_Guidance or spawned instance
+            target_pids = set()
+            if self.guidance_notepad_pid:
+                target_pids.add(self.guidance_notepad_pid)
+            if self.notepad_process and self.notepad_process.pid:
+                target_pids.add(self.notepad_process.pid)
+
+            def _find_targets(h, extra):
                 try:
-                    self.notepad_process.terminate()
+                    title = win32gui.GetWindowText(h)
+                    if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title:
+                        _, pid = win32process.GetWindowThreadProcessId(h)
+                        extra.add(pid)
+                        # Tell Edit control it has no modifications (EM_SETMODIFY = 0) so no prompt appears
+                        try:
+                            children = []
+                            def _c(c_h, c_extra):
+                                if "Edit" in win32gui.GetClassName(c_h):
+                                    c_extra.append(c_h)
+                            win32gui.EnumChildWindows(h, _c, children)
+                            for ch in children:
+                                win32gui.SendMessage(ch, 0x00B9, 0, 0)
+                        except Exception:
+                            pass
+                        win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
                 except Exception:
                     pass
-                self.notepad_process = None
 
-            # 2. Post WM_CLOSE ONLY to CEO guidance windows
-            def _close_guidance_np(h, extra):
-                title = win32gui.GetWindowText(h)
-                if "CEO_Live_Guidance" in title or "CEO LIVE GUIDANCE" in title:
-                    win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
             try:
-                win32gui.EnumWindows(_close_guidance_np, None)
+                win32gui.EnumWindows(_find_targets, target_pids)
             except Exception:
                 pass
+
+            # Terminate the guidance PIDs forcefully with taskkill /F /PID
+            CREATE_NO_WINDOW = 0x08000000
+            for pid in target_pids:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid), "/T"],
+                        capture_output=True,
+                        creationflags=CREATE_NO_WINDOW
+                    )
+                except Exception:
+                    try:
+                        p = psutil.Process(pid)
+                        p.kill()
+                    except Exception:
+                        pass
+
+            self.guidance_notepad_pid = None
+            self.notepad_process = None
 
             # Clean up guidance file
             try:
@@ -1316,8 +1441,110 @@ class BackgroundWorkerAgent:
                     os.remove(self.guidance_file_path)
             except Exception:
                 pass
+
+    def handle_list_windows(self, result_url):
+        """Lists all open windows, application tabs and processes on worker desktop"""
+        windows = []
+        try:
+            fg_hwnd = win32gui.GetForegroundWindow()
+
+            def _enum_win(hwnd, extra):
+                try:
+                    if not win32gui.IsWindowVisible(hwnd):
+                        return
+                    title = win32gui.GetWindowText(hwnd).strip()
+                    if not title:
+                        return
+
+                    ignore_titles = ["Program Manager", "Windows Input Experience", "Settings", "Default IME", "MSCTFIME UI"]
+                    if title in ignore_titles:
+                        return
+
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    try:
+                        p = psutil.Process(pid)
+                        exe_name = p.name()
+                        mem_mb = round(p.memory_info().rss / (1024 * 1024), 1)
+                    except Exception:
+                        exe_name = "Application"
+                        mem_mb = 0
+
+                    is_active = (hwnd == fg_hwnd)
+
+                    extra.append({
+                        "hwnd": hwnd,
+                        "title": title,
+                        "appName": exe_name,
+                        "pid": pid,
+                        "memoryMb": mem_mb,
+                        "isActive": is_active
+                    })
+                except Exception:
+                    pass
+
+            win32gui.EnumWindows(_enum_win, windows)
+            windows.sort(key=lambda w: (not w["isActive"], -w["memoryMb"]))
         except Exception:
             pass
+
+        payload = {
+            "workerId": self.worker_id,
+            "action": "list_windows",
+            "windows": windows,
+            "count": len(windows),
+            "statusMessage": f"Active Windows: {len(windows)} application(s) detected",
+            "success": True,
+            "timestamp": int(time.time() * 1000)
+        }
+        try:
+            self.http_session.post(result_url, json=payload, timeout=3.0)
+        except Exception:
+            pass
+
+    def handle_close_window(self, pid, title, result_url):
+        """Forcefully closes a specific application window on worker desktop"""
+        CREATE_NO_WINDOW = 0x08000000
+        try:
+            if pid:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid), "/T"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+            elif title:
+                def _close_by_title(h, extra):
+                    try:
+                        if title.lower() in win32gui.GetWindowText(h).lower():
+                            _, p = win32process.GetWindowThreadProcessId(h)
+                            subprocess.run(["taskkill", "/F", "/PID", str(p), "/T"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+                            extra.append(p)
+                    except Exception:
+                        pass
+                killed = []
+                win32gui.EnumWindows(_close_by_title, killed)
+        except Exception:
+            pass
+        self.handle_list_windows(result_url)
+
+    def handle_focus_window(self, pid, title, result_url):
+        """Brings an application window to the foreground on the worker desktop"""
+        try:
+            def _find_focus(h, extra):
+                try:
+                    if pid:
+                        _, p = win32process.GetWindowThreadProcessId(h)
+                        if p == int(pid) and win32gui.IsWindowVisible(h):
+                            extra.append(h)
+                    elif title and title.lower() in win32gui.GetWindowText(h).lower():
+                        extra.append(h)
+                except Exception:
+                    pass
+
+            matched = []
+            win32gui.EnumWindows(_find_focus, matched)
+            if matched:
+                h = matched[0]
+                win32gui.ShowWindow(h, win32con.SW_RESTORE)
+                win32gui.SetForegroundWindow(h)
+        except Exception:
+            pass
+        self.handle_list_windows(result_url)
 
     def handle_power_command(self, action, result_url):
         """Executes remote executive power commands: shutdown, restart, sleep"""

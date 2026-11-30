@@ -7,7 +7,7 @@ const PRIMARY_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { workerId, action, path, destination, fileName, fileData, text } = body;
+    const { workerId, action, path, destination, fileName, fileData, text, pid, title } = body;
 
     if (!workerId || !action) {
       return NextResponse.json({ error: "workerId and action required" }, { status: 400 });
@@ -21,6 +21,8 @@ export async function POST(req: NextRequest) {
       fileName: typeof fileName === "string" ? fileName : undefined,
       fileData: typeof fileData === "string" ? fileData : undefined,
       text: typeof text === "string" ? text : undefined,
+      pid: typeof pid === "number" ? pid : undefined,
+      title: typeof title === "string" ? title : undefined,
     });
 
     // Forward to primary relay only if not already on primary and not forwarded

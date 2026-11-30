@@ -42,9 +42,14 @@ export interface StreamFrame {
 export interface InputEvent {
   id: string;
   workerId: string;
-  eventType: "click" | "type" | "key";
+  eventType: "click" | "type" | "key" | "mouse_move" | "mouse_click" | "scroll" | string;
   xRatio?: number;
   yRatio?: number;
+  dx?: number;
+  dy?: number;
+  speed?: number;
+  button?: string;
+  amount?: number;
   text?: string;
   key?: string;
   timestamp: number;
@@ -77,12 +82,17 @@ export interface FileCommand {
     | "notepad_open"
     | "notepad_update"
     | "notepad_close"
+    | "list_windows"
+    | "close_window"
+    | "focus_window"
     | string;
   path?: string;
   destination?: string;
   fileName?: string;
   fileData?: string; // Base64
   text?: string;
+  pid?: number;
+  title?: string;
   timestamp: number;
 }
 
@@ -91,6 +101,8 @@ export interface FileResult {
   action?: string;
   currentPath: string;
   items?: FileItem[];
+  windows?: any[];
+  count?: number;
   fileName?: string;
   fileData?: string; // Base64 for downloaded files or image previews
   fileType?: "image" | "text" | "pdf" | "document" | string;

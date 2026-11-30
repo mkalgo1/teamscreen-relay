@@ -55,7 +55,16 @@ interface CustomerLog {
   timestamp: number;
 }
 
-type TabView = "stream" | "files" | "fleet" | "cs" | "gps";
+export interface ActiveWindowItem {
+  hwnd: number;
+  title: string;
+  appName: string;
+  pid: number;
+  memoryMb: number;
+  isActive: boolean;
+}
+
+type TabView = "stream" | "files" | "apps" | "fleet" | "cs" | "gps";
 
 const PRIMARY_DEFAULT_RELAY = "https://teamscreen-relay-mktradez.vercel.app";
 
@@ -117,6 +126,19 @@ export default function CEOAdminMiniApp() {
     title: string;
     description: string;
   } | null>(null);
+
+  // Active Applications & Windows State
+  const [activeWindows, setActiveWindows] = useState<ActiveWindowItem[]>([]);
+  const [windowsLoading, setWindowsLoading] = useState(false);
+
+  // Virtual Joystick & Remote Mouse/Touchpad State
+  const [showJoystick, setShowJoystick] = useState(true);
+  const [showFullKeyboard, setShowFullKeyboard] = useState(false);
+  const [joystickSpeed, setJoystickSpeed] = useState<number>(1.5);
+  const [joystickPos, setJoystickPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const joystickIntervalRef = useRef<any>(null);
+  const joystickActiveRef = useRef(false);
+  const joystickDeltaRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
 
   const guidanceTypingTimerRef = useRef<NodeJS.Timeout | null>(null);
   const lastFileTsRef = useRef<number>(0);
@@ -392,6 +414,145 @@ export default function CEOAdminMiniApp() {
     }
   };
 
+  const sendMouseMove = async (dx: number, dy: number, speed: number = 1.0) => {
+    if (!selectedWorkerId) return;
+    try {
+      await fetch(`${relayUrl}/api/stream/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          eventType: "mouse_move",
+          dx,
+          dy,
+          speed,
+        }),
+      });
+    } catch {}
+  };
+
+  const sendMouseClick = async (button: "left" | "right" | "double") => {
+    if (!selectedWorkerId) return;
+    triggerHaptic();
+    try {
+      await fetch(`${relayUrl}/api/stream/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          eventType: "mouse_click",
+          button,
+        }),
+      });
+    } catch {}
+  };
+
+  const sendScroll = async (amount: number) => {
+    if (!selectedWorkerId) return;
+    triggerHaptic();
+    try {
+      await fetch(`${relayUrl}/api/stream/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workerId: selectedWorkerId,
+          eventType: "scroll",
+          amount,
+        }),
+      });
+    } catch {}
+  };
+
+  const startJoystick = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    joystickActiveRef.current = true;
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+
+    const updateFromPointer = (clientX: number, clientY: number, target: HTMLElement) => {
+      const rect = target.getBoundingClientRect();
+      const centerX = rect.left + rect.width / 2;
+      const centerY = rect.top + rect.height / 2;
+      const rawX = clientX - centerX;
+      const rawY = clientY - centerY;
+      const maxRadius = rect.width / 2 - 16;
+      const dist = Math.hypot(rawX, rawY);
+      const angle = Math.atan2(rawY, rawX);
+      const clampedDist = Math.min(dist, maxRadius);
+      const posX = Math.cos(angle) * clampedDist;
+      const posY = Math.sin(angle) * clampedDist;
+
+      setJoystickPos({ x: posX, y: posY });
+      joystickDeltaRef.current = {
+        dx: (posX / maxRadius) * 22,
+        dy: (posY / maxRadius) * 22,
+      };
+    };
+
+    updateFromPointer(e.clientX, e.clientY, e.currentTarget);
+
+    if (joystickIntervalRef.current) clearInterval(joystickIntervalRef.current);
+    joystickIntervalRef.current = setInterval(() => {
+      if (joystickActiveRef.current && (joystickDeltaRef.current.dx !== 0 || joystickDeltaRef.current.dy !== 0)) {
+        sendMouseMove(joystickDeltaRef.current.dx, joystickDeltaRef.current.dy, joystickSpeed);
+      }
+    }, 60);
+  };
+
+  const moveJoystick = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!joystickActiveRef.current) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const rawX = e.clientX - centerX;
+    const rawY = e.clientY - centerY;
+    const maxRadius = rect.width / 2 - 16;
+    const dist = Math.hypot(rawX, rawY);
+    const angle = Math.atan2(rawY, rawX);
+    const clampedDist = Math.min(dist, maxRadius);
+    const posX = Math.cos(angle) * clampedDist;
+    const posY = Math.sin(angle) * clampedDist;
+
+    setJoystickPos({ x: posX, y: posY });
+    joystickDeltaRef.current = {
+      dx: (posX / maxRadius) * 22,
+      dy: (posY / maxRadius) * 22,
+    };
+  };
+
+  const stopJoystick = () => {
+    joystickActiveRef.current = false;
+    joystickDeltaRef.current = { dx: 0, dy: 0 };
+    setJoystickPos({ x: 0, y: 0 });
+    if (joystickIntervalRef.current) {
+      clearInterval(joystickIntervalRef.current);
+      joystickIntervalRef.current = null;
+    }
+  };
+
+  // Active Windows & Process Controls
+  const fetchActiveWindows = async () => {
+    if (!selectedWorkerId) return;
+    triggerHaptic();
+    setWindowsLoading(true);
+    sendFileCommand("list_windows");
+  };
+
+  const closeWorkerWindow = async (pid: number, title: string) => {
+    if (!selectedWorkerId) return;
+    triggerHaptic();
+    setWindowsLoading(true);
+    sendFileCommand("close_window", "", { pid, title });
+  };
+
+  const focusWorkerWindow = async (pid: number, title: string) => {
+    if (!selectedWorkerId) return;
+    triggerHaptic();
+    setWindowsLoading(true);
+    sendFileCommand("focus_window", "", { pid, title });
+  };
+
   // Guidance Notepad Toggle (Dispatches notepad_open / notepad_close once without loops)
   const toggleGuidanceNotepad = async (active: boolean) => {
     setIsNotepadOpen(active);
@@ -590,6 +751,17 @@ export default function CEOAdminMiniApp() {
                         }
                       : null
                   );
+                  setFileLoading(false);
+                  if (r.statusMessage) setFileStatus(r.statusMessage);
+                  return;
+                }
+
+                // Handle active open windows response
+                if (r.action === "list_windows") {
+                  if (Array.isArray(r.windows)) {
+                    setActiveWindows(r.windows);
+                  }
+                  setWindowsLoading(false);
                   setFileLoading(false);
                   if (r.statusMessage) setFileStatus(r.statusMessage);
                   return;
@@ -895,6 +1067,23 @@ export default function CEOAdminMiniApp() {
             type="button"
             onClick={() => {
               triggerHaptic();
+              setActiveTab("apps");
+              fetchActiveWindows();
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
+              activeTab === "apps"
+                ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <span>🪟</span>
+            <span>Active Apps</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic();
               setActiveTab("fleet");
             }}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
@@ -1030,13 +1219,133 @@ export default function CEOAdminMiniApp() {
               )}
             </div>
 
-            {/* Remote Keyboard Hotkeys Bar */}
+            {/* 🕹️ VIRTUAL JOYSTICK & REMOTE MOUSE CONTROLLER */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-xs text-slate-700 flex items-center gap-1.5">
+                  <span>🕹️</span> Virtual Mouse Joystick & Glide Controller
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-slate-400">Speed:</span>
+                  <div className="flex items-center gap-1">
+                    {[1.0, 1.5, 2.5].map((spd) => (
+                      <button
+                        key={spd}
+                        type="button"
+                        onClick={() => setJoystickSpeed(spd)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          joystickSpeed === spd
+                            ? "bg-blue-600 text-white"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
+                      >
+                        {spd}x
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowJoystick(!showJoystick)}
+                    className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                  >
+                    {showJoystick ? "Collapse" : "Expand"}
+                  </button>
+                </div>
+              </div>
+
+              {showJoystick && (
+                <div className="flex flex-col sm:flex-row items-center justify-around gap-4 p-2 bg-slate-50/70 rounded-xl border border-slate-100">
+                  {/* Circular Joystick */}
+                  <div className="flex flex-col items-center gap-1">
+                    <div
+                      onPointerDown={startJoystick}
+                      onPointerMove={moveJoystick}
+                      onPointerUp={stopJoystick}
+                      onPointerCancel={stopJoystick}
+                      className="w-32 h-32 rounded-full bg-slate-900 shadow-inner border-2 border-blue-500/40 relative flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing"
+                    >
+                      {/* Direction cross guides */}
+                      <div className="absolute w-full h-[1px] bg-slate-700/50 pointer-events-none" />
+                      <div className="absolute h-full w-[1px] bg-slate-700/50 pointer-events-none" />
+                      {/* Thumb stick */}
+                      <div
+                        style={{
+                          transform: `translate(${joystickPos.x}px, ${joystickPos.y}px)`,
+                          transition: joystickPos.x === 0 && joystickPos.y === 0 ? "transform 0.15s ease-out" : "none",
+                        }}
+                        className="w-12 h-12 rounded-full bg-gradient-to-tr from-blue-600 to-indigo-500 border-2 border-white shadow-md flex items-center justify-center text-white text-[10px] font-bold pointer-events-none"
+                      >
+                        DRAG
+                      </div>
+                    </div>
+                    <span className="text-[10px] text-slate-500 font-medium">Hold & Drag to glide cursor</span>
+                  </div>
+
+                  {/* Mouse Action Click & Scroll Buttons */}
+                  <div className="flex flex-col gap-2 w-full sm:w-auto">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => sendMouseClick("left")}
+                        disabled={!selectedWorkerId}
+                        className="py-2 px-3 bg-white hover:bg-blue-50 active:bg-blue-600 active:text-white text-slate-800 rounded-lg font-bold text-xs border border-slate-200 shadow-2xs transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+                      >
+                        🖱️ Left Click
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendMouseClick("double")}
+                        disabled={!selectedWorkerId}
+                        className="py-2 px-3 bg-white hover:bg-blue-50 active:bg-blue-600 active:text-white text-slate-800 rounded-lg font-bold text-xs border border-slate-200 shadow-2xs transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+                      >
+                        ⚡ Double Click
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendMouseClick("right")}
+                        disabled={!selectedWorkerId}
+                        className="py-2 px-3 bg-white hover:bg-blue-50 active:bg-blue-600 active:text-white text-slate-800 rounded-lg font-bold text-xs border border-slate-200 shadow-2xs transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+                      >
+                        🖱️ Right Click
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => sendScroll(150)}
+                        disabled={!selectedWorkerId}
+                        className="py-1.5 px-3 bg-slate-100 hover:bg-slate-200 active:bg-blue-100 text-slate-700 rounded-lg font-semibold text-xs border border-slate-200 transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+                      >
+                        ⬆️ Scroll Up
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendScroll(-150)}
+                        disabled={!selectedWorkerId}
+                        className="py-1.5 px-3 bg-slate-100 hover:bg-slate-200 active:bg-blue-100 text-slate-700 rounded-lg font-semibold text-xs border border-slate-200 transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+                      >
+                        ⬇️ Scroll Down
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* ⌨️ REMOTE KEYBOARD CONSOLE & FULL KEYBOARD TOGGLE */}
             <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-col gap-2">
               <div className="flex items-center justify-between">
                 <span className="font-bold text-xs text-slate-700 flex items-center gap-1">
                   <span>⌨️</span> Remote Keyboard Console
                 </span>
-                <span className="text-[10px] text-slate-400">Dispatch keys to active window</span>
+                <button
+                  type="button"
+                  onClick={() => setShowFullKeyboard(!showFullKeyboard)}
+                  className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+                >
+                  {showFullKeyboard ? "Hide Full Keyboard ▲" : "Show Full Keyboard ▼"}
+                </button>
               </div>
 
               {/* Fast Key Buttons */}
@@ -1048,10 +1357,10 @@ export default function CEOAdminMiniApp() {
                   { label: "Win ⊞", key: "win" },
                   { label: "Back ⌫", key: "backspace" },
                   { label: "Space", key: "space" },
+                  { label: "Del", key: "delete" },
                   { label: "↑", key: "up" },
                   { label: "↓", key: "down" },
                   { label: "←", key: "left" },
-                  { label: "→", key: "right" },
                 ].map((item) => (
                   <button
                     type="button"
@@ -1064,6 +1373,114 @@ export default function CEOAdminMiniApp() {
                   </button>
                 ))}
               </div>
+
+              {/* Hotkey Shortcuts Row */}
+              <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
+                {[
+                  { label: "Ctrl+C", key: "ctrl+c" },
+                  { label: "Ctrl+V", key: "ctrl+v" },
+                  { label: "Ctrl+Z", key: "ctrl+z" },
+                  { label: "Ctrl+A", key: "ctrl+a" },
+                  { label: "Win+D", key: "win+d" },
+                  { label: "Alt+Tab", key: "alt+tab" },
+                ].map((item) => (
+                  <button
+                    type="button"
+                    key={item.label}
+                    onClick={() => sendRemoteKey(item.key)}
+                    disabled={!selectedWorkerId}
+                    className="py-1 px-2 bg-blue-50 hover:bg-blue-100 active:bg-blue-200 text-blue-700 rounded text-[11px] font-bold border border-blue-200 transition-transform active:scale-95 cursor-pointer select-none disabled:opacity-50"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Expandable Full On-Screen QWERTY Keyboard */}
+              {showFullKeyboard && (
+                <div className="p-2.5 bg-slate-900 rounded-xl flex flex-col gap-1.5 select-none animate-in fade-in">
+                  {/* Row 1: Numbers */}
+                  <div className="flex justify-between gap-1">
+                    {["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="].map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => sendRemoteKey(k)}
+                        className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 active:bg-blue-600 text-white font-mono text-xs font-bold rounded"
+                      >
+                        {k}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Row 2: QWERTY */}
+                  <div className="flex justify-between gap-1">
+                    {["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"].map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => sendRemoteKey(k.toLowerCase())}
+                        className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 active:bg-blue-600 text-white font-mono text-xs font-bold rounded"
+                      >
+                        {k}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Row 3: ASDFGHJKL */}
+                  <div className="flex justify-between gap-1 px-2">
+                    {["A", "S", "D", "F", "G", "H", "J", "K", "L"].map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => sendRemoteKey(k.toLowerCase())}
+                        className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 active:bg-blue-600 text-white font-mono text-xs font-bold rounded"
+                      >
+                        {k}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Row 4: ZXCVBNM */}
+                  <div className="flex justify-between gap-1 px-4">
+                    {["Z", "X", "C", "V", "B", "N", "M"].map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => sendRemoteKey(k.toLowerCase())}
+                        className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 active:bg-blue-600 text-white font-mono text-xs font-bold rounded"
+                      >
+                        {k}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Row 5: Action Bottom */}
+                  <div className="flex items-center gap-1.5 mt-1">
+                    <button
+                      type="button"
+                      onClick={() => sendRemoteKey("space")}
+                      className="flex-3 py-1.5 bg-slate-700 hover:bg-slate-600 active:bg-blue-600 text-white text-xs font-bold rounded"
+                    >
+                      SPACE
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => sendRemoteKey("backspace")}
+                      className="flex-1 py-1.5 bg-slate-700 hover:bg-slate-600 active:bg-rose-600 text-white text-xs font-bold rounded"
+                    >
+                      ⌫
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => sendRemoteKey("enter")}
+                      className="flex-1 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded"
+                    >
+                      ENTER ↵
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Text Typing Dispatch */}
               <div className="flex items-center gap-1.5 mt-1">
@@ -1813,6 +2230,134 @@ export default function CEOAdminMiniApp() {
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* ========================================================================= */}
+        {/* TAB 6: ACTIVE DESKTOP APPLICATIONS & WINDOWS                            */}
+        {/* ========================================================================= */}
+        {activeTab === "apps" && (
+          <div className="flex flex-col gap-3">
+            {/* Header Card */}
+            <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
+                  <span>🪟</span> Active Desktop Applications & Windows
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Inspect currently opened browser tabs, documents, and programs running on the worker PC.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={fetchActiveWindows}
+                disabled={!selectedWorkerId || windowsLoading}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-lg font-bold text-xs shadow-xs transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+              >
+                <span>🔄</span>
+                <span>{windowsLoading ? "Scanning..." : "Refresh Windows"}</span>
+              </button>
+            </div>
+
+            {/* Windows List */}
+            {activeWindows.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-8 text-center flex flex-col items-center justify-center shadow-xs">
+                <span className="text-4xl mb-2">🪟</span>
+                <p className="font-bold text-sm text-slate-800">No active applications scanned yet</p>
+                <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                  {selectedWorkerId
+                    ? "Click 'Refresh Windows' above to inspect open programs and tabs on this worker PC."
+                    : "Select a worker from the top target selector."}
+                </p>
+                {selectedWorkerId && (
+                  <button
+                    type="button"
+                    onClick={fetchActiveWindows}
+                    className="mt-3 px-4 py-2 bg-blue-600 text-white rounded-lg font-bold text-xs shadow-xs"
+                  >
+                    Scan Windows Now
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {activeWindows.map((win, idx) => (
+                  <div
+                    key={`${win.pid}-${idx}`}
+                    className={`bg-white rounded-xl border p-3.5 shadow-xs flex flex-col justify-between gap-2.5 transition-all ${
+                      win.isActive
+                        ? "border-emerald-400 bg-emerald-50/20 ring-1 ring-emerald-400/50"
+                        : "border-slate-200 hover:border-slate-300"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span className="text-2xl shrink-0 mt-0.5">
+                          {win.appName.toLowerCase().includes("chrome")
+                            ? "🌐"
+                            : win.appName.toLowerCase().includes("edge")
+                            ? "🧭"
+                            : win.appName.toLowerCase().includes("notepad")
+                            ? "📝"
+                            : win.appName.toLowerCase().includes("code")
+                            ? "💻"
+                            : win.appName.toLowerCase().includes("excel") || win.appName.toLowerCase().includes("word")
+                            ? "📊"
+                            : win.appName.toLowerCase().includes("telegram")
+                            ? "✈️"
+                            : "🪟"}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold text-xs text-slate-900 truncate">
+                              {win.appName}
+                            </span>
+                            {win.isActive && (
+                              <span className="px-1.5 py-0.2 rounded-full bg-emerald-100 text-emerald-800 text-[9px] font-extrabold uppercase animate-pulse">
+                                Active Focus
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-700 font-medium line-clamp-2 mt-0.5">
+                            {win.title}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <span className="text-[10px] font-mono text-slate-500 block">PID: {win.pid}</span>
+                        {win.memoryMb > 0 && (
+                          <span className="text-[10px] font-mono font-semibold text-slate-600 block">
+                            {win.memoryMb} MB RAM
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Window Actions */}
+                    <div className="flex items-center justify-end gap-1.5 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => focusWorkerWindow(win.pid, win.title)}
+                        className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 active:bg-blue-200 text-blue-700 rounded-md font-bold text-[11px] border border-blue-200 transition-transform active:scale-95 cursor-pointer"
+                        title="Bring this window to foreground"
+                      >
+                        ↗️ Bring to Front
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => closeWorkerWindow(win.pid, win.title)}
+                        className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 active:bg-rose-200 text-rose-700 rounded-md font-bold text-[11px] border border-rose-200 transition-transform active:scale-95 cursor-pointer"
+                        title="Force close this application"
+                      >
+                        ✕ Close App
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

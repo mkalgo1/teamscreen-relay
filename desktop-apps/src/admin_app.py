@@ -330,6 +330,20 @@ class CEOAdminApp(ctk.CTk):
         )
         self.nav_btn_gps.pack(side="left", padx=2, pady=2)
 
+        self.nav_btn_apps = ctk.CTkButton(
+            self.nav_bar,
+            text="🪟 Active Apps",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color="transparent",
+            hover_color="#E2E8F0",
+            text_color="#64748B",
+            width=115,
+            height=34,
+            corner_radius=6,
+            command=lambda: self.switch_to_view("apps")
+        )
+        self.nav_btn_apps.pack(side="left", padx=2, pady=2)
+
         # Aliases for backward compatibility
         self.files_toggle_btn = self.nav_btn_files
         self.cs_logs_btn = self.nav_btn_cs
@@ -864,6 +878,42 @@ class CEOAdminApp(ctk.CTk):
         self.gps_scroll = ctk.CTkScrollableFrame(self.gps_view_frame, fg_color="#F8FAFC")
         self.gps_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
+        # --- ACTIVE APPLICATIONS & WINDOWS VIEW WIDGETS ---
+        self.apps_view_frame = ctk.CTkFrame(self.center_area, fg_color="#FFFFFF", border_color="#E2E8F0", border_width=1, corner_radius=8)
+
+        apps_top = ctk.CTkFrame(self.apps_view_frame, fg_color="#F8FAFC", height=46, corner_radius=6, border_color="#E2E8F0", border_width=1)
+        apps_top.pack(fill="x", padx=12, pady=(12, 6))
+
+        apps_title = ctk.CTkLabel(
+            apps_top,
+            text="🪟 Active Desktop Applications & Window Manager",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color="#0F172A"
+        )
+        apps_title.pack(side="left", padx=12)
+
+        apps_refresh_btn = ctk.CTkButton(
+            apps_top,
+            text="🔄 Refresh Windows",
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            text_color="#FFFFFF",
+            width=150,
+            command=self.request_list_windows
+        )
+        apps_refresh_btn.pack(side="right", padx=8)
+
+        self.apps_status_lbl = ctk.CTkLabel(
+            apps_top,
+            text="Click 'Refresh Windows' to scan open apps",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color="#64748B"
+        )
+        self.apps_status_lbl.pack(side="right", padx=12)
+
+        self.apps_scroll = ctk.CTkScrollableFrame(self.apps_view_frame, fg_color="#F8FAFC")
+        self.apps_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
         # --- BOTTOM ACTION BARS ---
         # Remote Keystrokes & Password Injection Console
         input_bar = ctk.CTkFrame(self.viewport_container, fg_color="#FFFFFF", height=48, corner_radius=8, border_color="#E2E8F0", border_width=1)
@@ -986,9 +1036,10 @@ class CEOAdminApp(ctk.CTk):
         self.file_view_frame.pack_forget()
         self.cs_logs_view_frame.pack_forget()
         self.gps_view_frame.pack_forget()
+        self.apps_view_frame.pack_forget()
 
         # Reset all navigation tabs to inactive state
-        for btn in [self.nav_btn_stream, self.nav_btn_files, self.nav_btn_cs, self.nav_btn_gps]:
+        for btn in [self.nav_btn_stream, self.nav_btn_files, self.nav_btn_cs, self.nav_btn_gps, self.nav_btn_apps]:
             btn.configure(fg_color="transparent", hover_color="#E2E8F0", text_color="#64748B", border_width=0)
 
         if target == "stream":
@@ -1008,6 +1059,10 @@ class CEOAdminApp(ctk.CTk):
             self.nav_btn_gps.configure(fg_color="#FFFFFF", hover_color="#F8FAFC", text_color="#0284C7", border_color="#CBD5E1", border_width=1)
             self.last_gps_signature = None  # Force fresh render on tab switch
             self.render_gps_locations()
+        elif target == "apps":
+            self.apps_view_frame.pack(fill="both", expand=True)
+            self.nav_btn_apps.configure(fg_color="#FFFFFF", hover_color="#F8FAFC", text_color="#4F46E5", border_color="#CBD5E1", border_width=1)
+            self.request_list_windows()
 
     def fetch_cs_logs(self):
         self.cs_status_lbl.configure(text="Fetching logs from relay...", text_color="#38BDF8")
@@ -1142,6 +1197,108 @@ class CEOAdminApp(ctk.CTk):
             messagebox.showinfo("Export Successful", f"Exported {len(self.cached_cs_logs)} records to:\n{save_path}")
         except Exception as e:
             messagebox.showerror("Export Failed", f"Could not save CSV:\n{str(e)}")
+
+    def request_list_windows(self):
+        if not self.selected_worker_id:
+            messagebox.showinfo("Target Required", "Please select an online worker node first.")
+            return
+        self.apps_status_lbl.configure(text="Scanning open windows...", text_color="#2563EB")
+        self.send_file_command("list_windows")
+
+    def render_active_windows(self, windows):
+        for widget in self.apps_scroll.winfo_children():
+            widget.destroy()
+
+        if not windows:
+            empty_lbl = ctk.CTkLabel(
+                self.apps_scroll,
+                text="No active application windows detected.\nClick 'Refresh Windows' above.",
+                font=ctk.CTkFont(family="Segoe UI", size=13),
+                text_color="#94A3B8"
+            )
+            empty_lbl.pack(pady=40)
+            self.apps_status_lbl.configure(text="No windows detected", text_color="#64748B")
+            return
+
+        self.apps_status_lbl.configure(text=f"{len(windows)} application(s) detected", text_color="#059669")
+
+        for win in windows:
+            title = win.get("title", "")
+            app_name = win.get("appName", "Application")
+            pid = win.get("pid", 0)
+            mem_mb = win.get("memoryMb", 0)
+            is_active = win.get("isActive", False)
+
+            row = ctk.CTkFrame(
+                self.apps_scroll,
+                fg_color="#EFF6FF" if is_active else "#FFFFFF",
+                border_color="#3B82F6" if is_active else "#E2E8F0",
+                border_width=1,
+                corner_radius=6
+            )
+            row.pack(fill="x", pady=3, padx=4)
+
+            left_f = ctk.CTkFrame(row, fg_color="transparent")
+            left_f.pack(side="left", fill="both", expand=True, padx=10, pady=8)
+
+            badge_text = f"● ACTIVE FOCUS // {app_name}" if is_active else f"● {app_name}"
+            badge_color = "#059669" if is_active else "#64748B"
+            top_lbl = ctk.CTkLabel(
+                left_f,
+                text=badge_text,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                text_color=badge_color
+            )
+            top_lbl.pack(anchor="w")
+
+            title_lbl = ctk.CTkLabel(
+                left_f,
+                text=title,
+                font=ctk.CTkFont(family="Segoe UI", size=12),
+                text_color="#0F172A",
+                wraplength=600,
+                justify="left"
+            )
+            title_lbl.pack(anchor="w", pady=(2, 0))
+
+            right_f = ctk.CTkFrame(row, fg_color="transparent")
+            right_f.pack(side="right", padx=10, pady=8)
+
+            meta_text = f"PID: {pid} | {mem_mb} MB"
+            meta_lbl = ctk.CTkLabel(
+                right_f,
+                text=meta_text,
+                font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+                text_color="#64748B"
+            )
+            meta_lbl.pack(anchor="e")
+
+            act_f = ctk.CTkFrame(right_f, fg_color="transparent")
+            act_f.pack(anchor="e", pady=(4, 0))
+
+            focus_btn = ctk.CTkButton(
+                act_f,
+                text="↗️ Focus",
+                width=75,
+                height=26,
+                fg_color="#2563EB",
+                hover_color="#1D4ED8",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda p=pid, t=title: self.send_file_command("focus_window", pid=p, title=t)
+            )
+            focus_btn.pack(side="left", padx=2)
+
+            close_btn = ctk.CTkButton(
+                act_f,
+                text="✕ Close",
+                width=75,
+                height=26,
+                fg_color="#EF4444",
+                hover_color="#DC2626",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda p=pid, t=title: self.send_file_command("close_window", pid=p, title=t)
+            )
+            close_btn.pack(side="left", padx=2)
 
     def purge_inactive_workers(self):
         try:
@@ -2104,6 +2261,8 @@ class CEOAdminApp(ctk.CTk):
                                     self.after(0, self.show_in_app_preview, res)
                                 elif action == "download" and file_data and file_name:
                                     self.after(0, self.handle_received_file_download, file_name, file_data)
+                                elif action == "list_windows":
+                                    self.after(0, lambda w=res.get("windows", []): self.render_active_windows(w))
                                 elif action in ("list", "upload", "delete", "mkdir", "copy", "move", "list_trash", "empty_trash", "restore_trash", "delete_trash_item") or items:
                                     if cur_path:
                                         self.folder_cache[cur_path] = (items, ts)

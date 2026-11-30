@@ -29,6 +29,7 @@ interface WorkerInfo {
 
 interface FileItem {
   name: string;
+  path?: string;
   isDir: boolean;
   size: number;
   modified: number;
@@ -86,6 +87,7 @@ export default function CEOAdminMiniApp() {
 
   // File Manager State
   const [currentPath, setCurrentPath] = useState<string>("THIS_PC");
+  const [pathInput, setPathInput] = useState<string>("THIS_PC");
   const [fileItems, setFileItems] = useState<FileItem[]>([]);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [fileStatus, setFileStatus] = useState<string>("");
@@ -427,7 +429,9 @@ export default function CEOAdminMiniApp() {
 
               if (ts > lastFileTsRef.current || attempts > 5) {
                 lastFileTsRef.current = ts;
-                setCurrentPath(r.currentPath || path || "THIS_PC");
+                const targetP = r.currentPath || path || "THIS_PC";
+                setCurrentPath(targetP);
+                setPathInput(targetP);
                 if (Array.isArray(r.items)) {
                   setFileItems(r.items);
                 }
@@ -987,13 +991,31 @@ export default function CEOAdminMiniApp() {
                 🔄
               </button>
 
-              {/* Current Path Bar */}
-              <div className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-700 truncate">
-                {currentPath === "THIS_PC"
-                  ? "This PC (Hard & Removable Disks)"
-                  : currentPath === "RECYCLE_BIN"
-                  ? "Recycle Bin (Trash)"
-                  : currentPath}
+              {/* Current Path Bar (Editable with Go button) */}
+              <div className="flex-1 flex items-center gap-1 min-w-0">
+                <input
+                  type="text"
+                  value={pathInput}
+                  onChange={(e) => setPathInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && pathInput.trim()) {
+                      sendFileCommand("list", pathInput.trim());
+                    }
+                  }}
+                  className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-800 truncate focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+                  placeholder="e.g. THIS_PC, C:\, C:\Users..."
+                />
+                <button
+                  onClick={() => {
+                    if (pathInput.trim()) {
+                      sendFileCommand("list", pathInput.trim());
+                    }
+                  }}
+                  disabled={!selectedWorkerId || fileLoading}
+                  className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs border border-slate-200 transition-colors"
+                >
+                  Go
+                </button>
               </div>
 
               {/* Upload & New Folder Buttons */}
@@ -1044,13 +1066,26 @@ export default function CEOAdminMiniApp() {
                     const isSelected = selectedFile?.name === item.name;
 
                     const getItemFullPath = () => {
-                      if (currentPath === "THIS_PC") {
+                      // 1. If item has explicit path (e.g. "C:\" for drives), use it
+                      if (item.path) {
+                        return item.path.endsWith("\\") ? item.path : `${item.path}\\`;
+                      }
+                      // 2. Extract drive letter from name e.g. "Local Disk (C:)" -> "C:\"
+                      const driveMatch = item.name.match(/\(([a-zA-Z]:)\)/);
+                      if (driveMatch) {
+                        return `${driveMatch[1]}\\`;
+                      }
+                      // 3. Bare drive name e.g. "C:" or "C:\"
+                      if (/^[a-zA-Z]:\\?$/.test(item.name)) {
                         return item.name.endsWith("\\") ? item.name : `${item.name}\\`;
                       }
-                      if (currentPath.endsWith("\\")) {
-                        return `${currentPath}${item.name}`;
+                      // 4. If currentPath is THIS_PC or empty
+                      if (currentPath === "THIS_PC" || !currentPath) {
+                        return item.name;
                       }
-                      return `${currentPath}\\${item.name}`;
+                      // 5. Normal folder or file concatenation
+                      const cleanBase = currentPath.endsWith("\\") ? currentPath : `${currentPath}\\`;
+                      return `${cleanBase}${item.name}`;
                     };
 
                     return (

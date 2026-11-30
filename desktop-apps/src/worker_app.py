@@ -563,6 +563,17 @@ class BackgroundWorkerAgent:
             return os.path.join(os.path.expanduser("~"), "Downloads")
         elif target_path in ("C:", "C:\\"):
             return "C:\\"
+
+        # Auto-extract drive letter from patterns like "Local Disk (C:)" or "USB (D:)"
+        import re
+        drive_match = re.search(r'\(([A-Za-z]:)\)', target_path)
+        if drive_match:
+            return f"{drive_match.group(1)}\\"
+
+        # If bare drive letter e.g. "C:" without slash
+        if re.match(r'^[A-Za-z]:$', target_path):
+            return f"{target_path}\\"
+
         return os.path.abspath(target_path)
 
     def handle_list_directory(self, target_path, result_url, status_msg=None):

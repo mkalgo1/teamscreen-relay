@@ -373,6 +373,9 @@ export function queueFileCommand(cmd: Omit<FileCommand, "id" | "timestamp">): Fi
   if (queue.length > 20) queue.shift();
   store.fileCommands.set(cmd.workerId, queue);
 
+  // Invalidate any previous stale result so pollers never receive old results
+  store.fileResults.delete(cmd.workerId);
+
   return fileCmd;
 }
 

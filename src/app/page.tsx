@@ -78,6 +78,8 @@ export default function CEOAdminMiniApp() {
   const imgRef = useRef<HTMLImageElement>(null);
   const frameCountRef = useRef(0);
   const lastFpsTimeRef = useRef(0);
+  const lastFrameTsRef = useRef(0);
+  const lastClickTimeRef = useRef(0);
   const [currentTime, setCurrentTime] = useState<number>(0);
 
   // Keyboard & Guidance State
@@ -219,48 +221,61 @@ export default function CEOAdminMiniApp() {
     }
   };
 
-  // High-Speed Adaptive Frame Pulling Loop (Direct + Non-blocking)
+  // Smooth Low-Latency Adaptive Frame Pulling Loop (Direct, In-Flight Guarded & Monotonic)
   useEffect(() => {
     if (!selectedWorkerId || !isStreaming || activeTab !== "stream") {
       setCurrentFrame(null);
       setFps(0);
+      lastFrameTsRef.current = 0;
       return;
     }
 
     let active = true;
+    let inFlight = false;
 
     const pullFrame = async () => {
       if (!active) return;
+      if (inFlight) {
+        setTimeout(pullFrame, 25);
+        return;
+      }
+      inFlight = true;
+
       try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 2000);
+
         const res = await fetch(
           `${relayUrl}/api/stream/frame?workerId=${encodeURIComponent(selectedWorkerId)}&t=${Date.now()}`,
-          { cache: "no-store" }
+          { cache: "no-store", signal: controller.signal }
         );
+        clearTimeout(timeout);
+
         if (res.ok && active) {
           const data = await res.json();
           if (data.ok && data.frame) {
-            // Preload to eliminate flicker
-            const img = new Image();
-            img.onload = () => {
-              if (active) {
-                setCurrentFrame(`data:image/jpeg;base64,${data.frame}`);
-                frameCountRef.current += 1;
-                const now = Date.now();
-                if (now - lastFpsTimeRef.current >= 1000) {
-                  setFps(frameCountRef.current);
-                  frameCountRef.current = 0;
-                  lastFpsTimeRef.current = now;
-                }
+            const frameTs = data.timestamp || Date.now();
+            // Strictly advance forward in time: never allow an older frame to overwrite a newer frame
+            if (frameTs >= lastFrameTsRef.current) {
+              lastFrameTsRef.current = frameTs;
+              setCurrentFrame(`data:image/jpeg;base64,${data.frame}`);
+
+              frameCountRef.current += 1;
+              const now = Date.now();
+              if (now - lastFpsTimeRef.current >= 1000) {
+                setFps(frameCountRef.current);
+                frameCountRef.current = 0;
+                lastFpsTimeRef.current = now;
               }
-            };
-            img.src = `data:image/jpeg;base64,${data.frame}`;
+            }
           }
         }
       } catch (err) {
-        console.error("Error pulling frame:", err);
+        // Transient error or abort - continue next loop
       } finally {
+        inFlight = false;
         if (active) {
-          // Adaptive fast frame interval (35ms ~ 28 FPS)
+          // Dynamic adaptive pace: 35ms (~28 FPS) smooth without browser stutter
           setTimeout(pullFrame, 35);
         }
       }
@@ -272,26 +287,21 @@ export default function CEOAdminMiniApp() {
     };
   }, [selectedWorkerId, isStreaming, activeTab, relayUrl]);
 
-  // Touch / Click on Screen canvas to dispatch precision remote click
-  const handleCanvasClick = async (e: React.MouseEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+  // Touch / Pointer on Screen canvas to dispatch precision remote click (Debounced single tap)
+  const handleCanvasClick = async (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
     if (!selectedWorkerId || !imgRef.current) return;
+
+    // Strict 250ms debounce to prevent touchstart + click double-dispatch
+    const now = Date.now();
+    if (now - lastClickTimeRef.current < 250) {
+      return;
+    }
+    lastClickTimeRef.current = now;
     triggerHaptic();
 
     const rect = imgRef.current.getBoundingClientRect();
-    let clientX = 0;
-    let clientY = 0;
-
-    if ("touches" in e) {
-      if (e.touches.length === 0) return;
-      clientX = e.touches[0].clientX;
-      clientY = e.touches[0].clientY;
-    } else {
-      clientX = e.clientX;
-      clientY = e.clientY;
-    }
-
-    const clickX = clientX - rect.left;
-    const clickY = clientY - rect.top;
+    const clickX = e.clientX - rect.left;
+    const clickY = e.clientY - rect.top;
 
     if (clickX < 0 || clickX > rect.width || clickY < 0 || clickY > rect.height) {
       return;
@@ -301,8 +311,8 @@ export default function CEOAdminMiniApp() {
     const yRatio = Math.max(0, Math.min(1, clickY / rect.height));
 
     // Show visual ripple
-    setClickEffect({ x: clientX, y: clientY });
-    setTimeout(() => setClickEffect(null), 500);
+    setClickEffect({ x: e.clientX, y: e.clientY });
+    setTimeout(() => setClickEffect(null), 400);
 
     try {
       await fetch(`${relayUrl}/api/stream/input`, {
@@ -393,12 +403,13 @@ export default function CEOAdminMiniApp() {
     }
   };
 
-  // Remote File Manager Operations (Exact Match for WorkerRelay Actions)
+  // Remote File Manager Operations (Instant Single-Tap Dispatch & Verified Result Sync)
   const sendFileCommand = async (action: string, path?: string, extra?: Record<string, any>) => {
     if (!selectedWorkerId) return;
     triggerHaptic();
     setFileLoading(true);
-    setFileStatus(`Executing ${action}...`);
+    setFileStatus(`Loading ${path || action}...`);
+    const cmdStartTime = Date.now();
 
     try {
       await fetch(`${relayUrl}/api/files/command`, {
@@ -412,9 +423,12 @@ export default function CEOAdminMiniApp() {
         }),
       });
 
-      // Adaptive burst polling for result (every 120ms, up to 35 attempts)
+      // Rapid adaptive polling for fresh command result (every 100ms)
       let attempts = 0;
+      let finished = false;
+
       const pollResult = async () => {
+        if (finished) return;
         attempts++;
         try {
           const res = await fetch(
@@ -427,7 +441,9 @@ export default function CEOAdminMiniApp() {
               const r = data.result;
               const ts = r.timestamp || 0;
 
-              if (ts > lastFileTsRef.current || attempts > 5) {
+              // Strictly require fresh result matching or newer than command dispatch time
+              if (ts >= cmdStartTime - 200) {
+                finished = true;
                 lastFileTsRef.current = ts;
                 const targetP = r.currentPath || path || "THIS_PC";
                 setCurrentPath(targetP);
@@ -453,15 +469,15 @@ export default function CEOAdminMiniApp() {
           }
         } catch {}
 
-        if (attempts < 35) {
-          setTimeout(pollResult, 120);
-        } else {
+        if (attempts < 45 && !finished) {
+          setTimeout(pollResult, 100);
+        } else if (!finished) {
           setFileLoading(false);
-          setFileStatus("Command completed or waiting for worker response.");
+          setFileStatus("Ready");
         }
       };
 
-      setTimeout(pollResult, 100);
+      setTimeout(pollResult, 75);
     } catch (err) {
       console.error("File command error:", err);
       setFileLoading(false);
@@ -666,11 +682,12 @@ export default function CEOAdminMiniApp() {
       <nav className="bg-white border-b border-slate-200 px-2 sticky top-[85px] z-40 shadow-2xs">
         <div className="max-w-7xl mx-auto flex items-center justify-between overflow-x-auto no-scrollbar gap-1 py-1">
           <button
+            type="button"
             onClick={() => {
               triggerHaptic();
               setActiveTab("stream");
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
               activeTab === "stream"
                 ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
                 : "text-slate-600 hover:bg-slate-100"
@@ -681,11 +698,12 @@ export default function CEOAdminMiniApp() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               triggerHaptic();
               setActiveTab("files");
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
               activeTab === "files"
                 ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
                 : "text-slate-600 hover:bg-slate-100"
@@ -696,11 +714,12 @@ export default function CEOAdminMiniApp() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               triggerHaptic();
               setActiveTab("fleet");
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
               activeTab === "fleet"
                 ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
                 : "text-slate-600 hover:bg-slate-100"
@@ -711,11 +730,12 @@ export default function CEOAdminMiniApp() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               triggerHaptic();
               setActiveTab("cs");
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
               activeTab === "cs"
                 ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
                 : "text-slate-600 hover:bg-slate-100"
@@ -726,11 +746,12 @@ export default function CEOAdminMiniApp() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               triggerHaptic();
               setActiveTab("gps");
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95 ${
               activeTab === "gps"
                 ? "bg-blue-600 text-white shadow-xs shadow-blue-500/20"
                 : "text-slate-600 hover:bg-slate-100"
@@ -753,9 +774,10 @@ export default function CEOAdminMiniApp() {
             <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => setStreamActive(!isStreaming)}
                   disabled={!selectedWorkerId}
-                  className={`flex items-center gap-1.5 px-4 py-2 rounded-lg font-bold text-xs text-white shadow-sm transition-transform active:scale-95 ${
+                  className={`flex items-center gap-1.5 px-4 py-2 rounded-lg font-bold text-xs text-white shadow-sm transition-transform active:scale-95 cursor-pointer select-none ${
                     isStreaming
                       ? "bg-rose-600 hover:bg-rose-700 shadow-rose-500/20"
                       : "bg-blue-600 hover:bg-blue-700 shadow-blue-500/20"
@@ -782,12 +804,11 @@ export default function CEOAdminMiniApp() {
               </div>
             </div>
 
-            {/* Video Canvas Container */}
+            {/* Video Canvas Container (Unified single onPointerDown with touch-none) */}
             <div
               ref={canvasContainerRef}
-              onClick={handleCanvasClick}
-              onTouchStart={handleCanvasClick}
-              className="relative w-full aspect-video bg-slate-900 rounded-xl overflow-hidden shadow-md flex items-center justify-center border border-slate-800 cursor-crosshair select-none"
+              onPointerDown={handleCanvasClick}
+              className="relative w-full aspect-video bg-slate-900 rounded-xl overflow-hidden shadow-md flex items-center justify-center border border-slate-800 cursor-crosshair select-none touch-none"
             >
               {currentFrame ? (
                 // eslint-disable-next-line @next/next/no-img-element
@@ -855,10 +876,11 @@ export default function CEOAdminMiniApp() {
                   { label: "→", key: "right" },
                 ].map((item) => (
                   <button
+                    type="button"
                     key={item.label}
                     onClick={() => sendRemoteKey(item.key)}
                     disabled={!selectedWorkerId}
-                    className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 active:bg-blue-100 active:text-blue-700 text-slate-700 rounded-md font-mono text-xs font-semibold text-center border border-slate-200 transition-colors disabled:opacity-50"
+                    className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 active:bg-blue-100 active:text-blue-700 text-slate-700 rounded-md font-mono text-xs font-semibold text-center border border-slate-200 transition-transform active:scale-95 cursor-pointer select-none disabled:opacity-50"
                   >
                     {item.label}
                   </button>
@@ -925,45 +947,50 @@ export default function CEOAdminMiniApp() {
             <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs">
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
                 <button
+                  type="button"
                   onClick={() => sendFileCommand("list", "THIS_PC")}
-                  disabled={!selectedWorkerId || fileLoading}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                  disabled={!selectedWorkerId}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 active:bg-blue-100 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95"
                 >
                   <span>💻</span>
                   <span>This PC</span>
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => sendFileCommand("list", "DOCUMENTS")}
-                  disabled={!selectedWorkerId || fileLoading}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                  disabled={!selectedWorkerId}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 active:bg-blue-100 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95"
                 >
                   <span>📄</span>
                   <span>Documents</span>
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => sendFileCommand("list", "DOWNLOADS")}
-                  disabled={!selectedWorkerId || fileLoading}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                  disabled={!selectedWorkerId}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 active:bg-blue-100 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95"
                 >
                   <span>⬇️</span>
                   <span>Downloads</span>
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => sendFileCommand("list", "DESKTOP")}
-                  disabled={!selectedWorkerId || fileLoading}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                  disabled={!selectedWorkerId}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-blue-50 active:bg-blue-100 hover:text-blue-700 hover:border-blue-300 border border-slate-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95"
                 >
                   <span>🖥️</span>
                   <span>Desktop</span>
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => sendFileCommand("list_trash", "RECYCLE_BIN")}
-                  disabled={!selectedWorkerId || fileLoading}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all"
+                  disabled={!selectedWorkerId}
+                  className="flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 active:bg-rose-200 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer select-none active:scale-95"
                 >
                   <span>🗑️</span>
                   <span>Recycle Bin</span>
@@ -974,18 +1001,20 @@ export default function CEOAdminMiniApp() {
             {/* Path & Navigation Controls */}
             <div className="bg-white rounded-xl border border-slate-200 p-2.5 shadow-xs flex items-center gap-2">
               <button
+                type="button"
                 onClick={handleNavigateUp}
-                disabled={!selectedWorkerId || currentPath === "THIS_PC" || fileLoading}
-                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50"
+                disabled={!selectedWorkerId || currentPath === "THIS_PC"}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50 cursor-pointer select-none active:scale-95"
                 title="Go Up One Folder"
               >
                 ⬆️ Up
               </button>
 
               <button
+                type="button"
                 onClick={() => sendFileCommand(currentPath === "RECYCLE_BIN" ? "list_trash" : "list", currentPath)}
-                disabled={!selectedWorkerId || fileLoading}
-                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50"
+                disabled={!selectedWorkerId}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-700 rounded-lg font-bold text-xs border border-slate-200 transition-colors disabled:opacity-50 cursor-pointer select-none active:scale-95"
                 title="Refresh Current Folder"
               >
                 🔄
@@ -1006,13 +1035,14 @@ export default function CEOAdminMiniApp() {
                   placeholder="e.g. THIS_PC, C:\, C:\Users..."
                 />
                 <button
+                  type="button"
                   onClick={() => {
                     if (pathInput.trim()) {
                       sendFileCommand("list", pathInput.trim());
                     }
                   }}
-                  disabled={!selectedWorkerId || fileLoading}
-                  className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs border border-slate-200 transition-colors"
+                  disabled={!selectedWorkerId}
+                  className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-700 font-bold rounded-lg text-xs border border-slate-200 transition-colors cursor-pointer select-none active:scale-95"
                 >
                   Go
                 </button>
@@ -1020,9 +1050,10 @@ export default function CEOAdminMiniApp() {
 
               {/* Upload & New Folder Buttons */}
               <button
+                type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={!selectedWorkerId || fileLoading || currentPath === "THIS_PC" || currentPath === "RECYCLE_BIN"}
-                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs shadow-xs transition-transform active:scale-95 disabled:opacity-50 flex items-center gap-1"
+                disabled={!selectedWorkerId || currentPath === "THIS_PC" || currentPath === "RECYCLE_BIN"}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-lg font-bold text-xs shadow-xs transition-transform active:scale-95 disabled:opacity-50 flex items-center gap-1 cursor-pointer select-none"
               >
                 <span>⬆️</span>
                 <span>Upload</span>
@@ -1091,16 +1122,16 @@ export default function CEOAdminMiniApp() {
                     return (
                       <div
                         key={`${item.name}-${idx}`}
+                        role="button"
+                        tabIndex={0}
                         onClick={() => {
                           triggerHaptic();
                           setSelectedFile(item);
-                        }}
-                        onDoubleClick={() => {
                           if (item.isDir || isDrive) {
                             sendFileCommand("list", getItemFullPath());
                           }
                         }}
-                        className={`px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50 transition-colors cursor-pointer ${
+                        className={`px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50 active:bg-blue-50/80 transition-colors cursor-pointer select-none ${
                           isSelected ? "bg-blue-50/70" : ""
                         }`}
                       >
@@ -1118,12 +1149,12 @@ export default function CEOAdminMiniApp() {
                             {isDrive && item.driveUsedPercent !== undefined && (
                               <div className="flex items-center gap-2 mt-1">
                                 <div className="w-24 h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-full ${
-                                      item.driveUsedPercent > 85 ? "bg-rose-500" : "bg-blue-500"
-                                    }`}
-                                    style={{ width: `${item.driveUsedPercent}%` }}
-                                  />
+                                <div
+                                  className={`h-full rounded-full ${
+                                    item.driveUsedPercent > 85 ? "bg-rose-500" : "bg-blue-500"
+                                  }`}
+                                  style={{ width: `${item.driveUsedPercent}%` }}
+                                />
                                 </div>
                                 <span className="text-[10px] text-slate-500 font-mono">
                                   {item.driveUsedPercent}% used
@@ -1151,34 +1182,37 @@ export default function CEOAdminMiniApp() {
                           {/* Quick Action Buttons */}
                           {item.isDir || isDrive ? (
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 triggerHaptic();
                                 sendFileCommand("list", getItemFullPath());
                               }}
-                              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-semibold"
+                              className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 active:bg-blue-200 text-blue-700 border border-blue-200 rounded-md text-xs font-semibold cursor-pointer select-none active:scale-95 transition-transform"
                             >
                               Open ➔
                             </button>
                           ) : item.isRecycleBinItem ? (
                             <div className="flex items-center gap-1">
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
                                   sendFileCommand("restore_trash", "", { fileName: item.name });
                                 }}
-                                className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded text-[10px] font-bold"
+                                className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 active:bg-emerald-200 text-emerald-700 border border-emerald-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
                               >
                                 Restore
                               </button>
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
                                   sendFileCommand("delete_trash_item", "", { fileName: item.name });
                                 }}
-                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold"
+                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 active:bg-rose-200 text-rose-700 border border-rose-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
                               >
                                 Delete
                               </button>
@@ -1186,28 +1220,31 @@ export default function CEOAdminMiniApp() {
                           ) : (
                             <div className="flex items-center gap-1">
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
                                   sendFileCommand("download", getItemFullPath(), { fileName: item.name });
                                 }}
-                                className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded text-[10px] font-bold"
+                                className="px-2 py-1 bg-blue-50 hover:bg-blue-100 active:bg-blue-200 text-blue-700 border border-blue-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
                                 title="Download File"
                               >
                                 ⬇️
                               </button>
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
                                   sendFileCommand("launch", getItemFullPath());
                                 }}
-                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded text-[10px] font-bold"
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-700 border border-slate-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
                                 title="Launch / Execute on Worker PC"
                               >
                                 🚀
                               </button>
                               <button
+                                type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   triggerHaptic();
@@ -1215,7 +1252,7 @@ export default function CEOAdminMiniApp() {
                                     sendFileCommand("delete", getItemFullPath());
                                   }
                                 }}
-                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold"
+                                className="px-2 py-1 bg-rose-50 hover:bg-rose-100 active:bg-rose-200 text-rose-700 border border-rose-200 rounded-md text-[10px] font-bold cursor-pointer select-none active:scale-95 transition-transform"
                                 title="Delete"
                               >
                                 🗑️
